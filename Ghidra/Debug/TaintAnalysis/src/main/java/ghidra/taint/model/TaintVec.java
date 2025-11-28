@@ -605,7 +605,7 @@ public class TaintVec {
 	/**
 	 * Supply the originating op
 	 * 
-	 * @param the originating op
+	 * @param op the originating op
 	 * @return the tagged TaintVec
 	 *
 	 */
