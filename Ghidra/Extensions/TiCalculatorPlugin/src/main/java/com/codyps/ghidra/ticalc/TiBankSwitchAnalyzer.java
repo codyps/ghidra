@@ -21,6 +21,7 @@ import ghidra.app.cmd.function.CreateFunctionCmd;
 import ghidra.app.plugin.core.analysis.AutoAnalysisManager;
 import ghidra.app.services.*;
 import ghidra.app.util.importer.MessageLog;
+import ghidra.framework.options.Options;
 import ghidra.program.model.address.*;
 import ghidra.program.disassemble.Disassembler;
 import ghidra.program.model.lang.*;
@@ -29,6 +30,7 @@ import ghidra.program.model.mem.*;
 import ghidra.program.model.pcode.*;
 import ghidra.program.model.scalar.Scalar;
 import ghidra.program.model.symbol.*;
+import ghidra.program.model.util.ObjectPropertyMap;
 import ghidra.util.exception.CancelledException;
 import ghidra.util.task.TaskMonitor;
 
@@ -39,17 +41,55 @@ public class TiBankSwitchAnalyzer extends AbstractAnalyzer {
 		"Finds TI calculator bank-port writes and adds references to resolvable bank overlays.";
 	private static final int MAX_VALUE_DEPTH = 64;
 	private static final int MAX_STACK_DEPTH = 256;
+	private static final int MAX_NESTED_RESOLUTIONS = 8;
 	private static final int MAX_VALUES = 32;
 	private static final int MAX_DECODE_VALUES = 64;
 	private static final int MAX_SUMMARY_BYTES = 128;
 	private static final int MAX_DESCRIBED_VALUES = 8;
 	private static final String BANK_EFFECT_PREFIX = "TI bank effect:";
 	private static final String BANK_ACCESS_PREFIX = "TI banked ";
+	private static final String IY_RECOVERY_OPTION = "TI-OS IY recovery";
+	private IyRecoveryMode iyRecoveryMode = IyRecoveryMode.AUTO;
+
+	public enum IyRecoveryMode {
+		OFF("Proof only"),
+		AUTO("Auto-detect TI-OS"),
+		ASSUME_TI_OS("Assume TI-OS ABI");
+
+		private final String display;
+
+		IyRecoveryMode(String display) {
+			this.display = display;
+		}
+
+		@Override
+		public String toString() {
+			return display;
+		}
+	}
 
 	public TiBankSwitchAnalyzer() {
 		super(NAME, DESCRIPTION, AnalyzerType.INSTRUCTION_ANALYZER);
 		setPriority(AnalysisPriority.REFERENCE_ANALYSIS.after());
 		setDefaultEnablement(true);
+	}
+
+	TiBankSwitchAnalyzer(IyRecoveryMode iyRecoveryMode) {
+		this();
+		this.iyRecoveryMode = iyRecoveryMode;
+	}
+
+	@Override
+	public void registerOptions(Options options, Program program) {
+		options.registerOption(IY_RECOVERY_OPTION, iyRecoveryMode, null,
+			"Controls recovery of the official TI-OS IY flags-base convention. AUTO requires " +
+				"a matching LD IY,flags instruction; reset state remains unknown.");
+		optionsChanged(options, program);
+	}
+
+	@Override
+	public void optionsChanged(Options options, Program program) {
+		iyRecoveryMode = options.getEnum(IY_RECOVERY_OPTION, iyRecoveryMode);
 	}
 
 	@Override
@@ -74,8 +114,10 @@ public class TiBankSwitchAnalyzer extends AbstractAnalyzer {
 		}
 
 		Set<Address> restoreStubEntries = discoverRestoreStubs(program, model, monitor, log);
+		boolean tiOsIyConvention = iyRecoveryMode == IyRecoveryMode.ASSUME_TI_OS ||
+			(iyRecoveryMode == IyRecoveryMode.AUTO && hasTiOsIyInitialization(program, model));
 		PcodeValueResolver resolver =
-			new PcodeValueResolver(program, restoreStubEntries);
+			new PcodeValueResolver(program, restoreStubEntries, model, tiOsIyConvention, monitor);
 		Map<Address, BankWriteEffect> bankWriteEffects = new HashMap<>();
 		// Rebuild the complete effect map on each invocation. Overlay disassembly can cause
 		// the instruction analyzer to be reinvoked with only the newly defined address set;
@@ -125,8 +167,33 @@ public class TiBankSwitchAnalyzer extends AbstractAnalyzer {
 					ti83SplitRestore ? List.of(0, 2) : bankPorts, restoreKind);
 			}
 		}
-		new MapperStateAnalyzer(program, model, bankWriteEffects, monitor, log).analyze();
+		new MapperStateAnalyzer(program, model, bankWriteEffects, resolver, monitor, log).analyze();
 		return true;
+	}
+
+	private static boolean hasTiOsIyInitialization(Program program, TiCalculatorModel model) {
+		Register iy = program.getRegister("IY");
+		AddressSpace defaultSpace = program.getAddressFactory().getDefaultAddressSpace();
+		if (iy == null) {
+			return false;
+		}
+		InstructionIterator instructions = program.getListing().getInstructions(true);
+		while (instructions.hasNext()) {
+			Instruction instruction = instructions.next();
+			if (!"LD".equalsIgnoreCase(instruction.getMnemonicString())) {
+				continue;
+			}
+			Register destination = registerOperand(instruction, 0);
+			Integer value = scalarOperand(instruction, 1);
+			Address address = instruction.getMinAddress();
+			if (address.getAddressSpace().equals(defaultSpace) &&
+				address.getUnsignedOffset() < TiCalculatorModel.PAGE_SIZE && destination != null &&
+				destination.equals(iy) && value != null &&
+				(value & 0xffff) == model.tiOsIyBase()) {
+				return true;
+			}
+		}
+		return false;
 	}
 
 	private static List<PcodeOp> ioStores(Program program, Instruction instruction) {
@@ -534,29 +601,35 @@ public class TiBankSwitchAnalyzer extends AbstractAnalyzer {
 		private final Program program;
 		private final TiCalculatorModel model;
 		private final Map<Address, BankWriteEffect> bankWriteEffects;
+		private final PcodeValueResolver resolver;
 		private final TaskMonitor monitor;
 		private final MessageLog log;
 		private final Listing listing;
 		private final ReferenceManager references;
 		private final AddressSpace defaultSpace;
+		private final ObjectPropertyMap<TiBankedMemoryAccessInfo> accessProperties;
 		private final Map<Address, MapperState> states = new HashMap<>();
 		private final ArrayDeque<Address> work = new ArrayDeque<>();
 
 		MapperStateAnalyzer(Program program, TiCalculatorModel model,
-				Map<Address, BankWriteEffect> bankWriteEffects, TaskMonitor monitor,
+				Map<Address, BankWriteEffect> bankWriteEffects, PcodeValueResolver resolver,
+				TaskMonitor monitor,
 				MessageLog log) {
 			this.program = program;
 			this.model = model;
 			this.bankWriteEffects = bankWriteEffects;
+			this.resolver = resolver;
 			this.monitor = monitor;
 			this.log = log;
 			listing = program.getListing();
 			references = program.getReferenceManager();
 			defaultSpace = program.getAddressFactory().getDefaultAddressSpace();
+			accessProperties = TiBankedMemoryAnalysis.getOrCreateMap(program);
 		}
 
 		void analyze() throws CancelledException {
 			clearPreviousMarkup();
+			accessProperties.clear();
 			seed(defaultSpace.getAddress(model.resetProgramCounter()), MapperState.reset(model));
 			for (int vector = 0; vector <= 0x38; vector += 8) {
 				if (vector != model.resetProgramCounter()) {
@@ -675,6 +748,9 @@ public class TiBankSwitchAnalyzer extends AbstractAnalyzer {
 			LinkedHashSet<String> targets = new LinkedHashSet<>();
 			LinkedHashSet<String> kinds = new LinkedHashSet<>();
 			for (Reference reference : instruction.getReferencesFrom()) {
+				if (!reference.getReferenceType().isFlow()) {
+					continue;
+				}
 				Address logical = logicalAddress(reference.getToAddress());
 				if (logical == null) {
 					continue;
@@ -711,12 +787,13 @@ public class TiBankSwitchAnalyzer extends AbstractAnalyzer {
 				else if (type.isFlow()) {
 					kinds.add("flow");
 				}
-				else if (type.isWrite()) {
-					kinds.add("write");
-				}
-				else if (type.isRead()) {
-					kinds.add("read");
-				}
+			}
+
+			List<TiBankedMemoryAccessInfo.Access> accesses =
+				analyzeMemoryAccesses(instruction, state, targets, kinds);
+			if (!accesses.isEmpty()) {
+				accessProperties.add(instruction.getMinAddress(),
+					new TiBankedMemoryAccessInfo(describeMapperState(state), accesses));
 			}
 			if (!targets.isEmpty()) {
 				String targetText = targets.size() <= MAX_DESCRIBED_VALUES ?
@@ -729,16 +806,318 @@ public class TiBankSwitchAnalyzer extends AbstractAnalyzer {
 			}
 		}
 
+		private List<TiBankedMemoryAccessInfo.Access> analyzeMemoryAccesses(
+				Instruction instruction, MapperState state, Set<String> targets, Set<String> kinds) {
+			List<TiBankedMemoryAccessInfo.Access> result = new ArrayList<>();
+			PcodeOp[] ops = instruction.getPcode();
+			for (int pcodeIndex = 0; pcodeIndex < ops.length; pcodeIndex++) {
+				PcodeOp op = ops[pcodeIndex];
+				for (PcodeMemoryAccess pcodeAccess : pcodeMemoryAccesses(op)) {
+					TiBankedMemoryAccessInfo.Kind kind = pcodeAccess.kind();
+					int size = pcodeAccess.size();
+					AddressValueSet logicalValues = pcodeAccess.logicalValues() != null ?
+						pcodeAccess.logicalValues() :
+						resolver.resolveAddressAt(instruction, pcodeAccess.pointer(), op);
+					int operandIndex = findOperandIndex(instruction, op, logicalValues, kind);
+					boolean indirect = pcodeAccess.indirect();
+					List<TiBankedMemoryAccessInfo.ByteDestination> destinations = new ArrayList<>();
+					boolean unknownMapping = logicalValues.unknown();
+					boolean touchesSwitchable = false;
+					for (int logicalStart : logicalValues.values()) {
+						for (int byteOffset = 0; byteOffset < size; byteOffset++) {
+							int logicalOffset = (logicalStart + byteOffset) & 0xffff;
+							int window = logicalOffset / TiCalculatorModel.PAGE_SIZE;
+							if (isSwitchableWindow(window)) {
+								touchesSwitchable = true;
+							}
+							List<Address> mapped = mapMemoryByte(logicalOffset, state);
+							if (mapped.isEmpty()) {
+								unknownMapping = true;
+								continue;
+							}
+							for (Address address : mapped) {
+								destinations.add(new TiBankedMemoryAccessInfo.ByteDestination(
+									byteOffset, logicalOffset, address.toString()));
+							}
+						}
+					}
+					TiBankedMemoryAccessInfo.Resolution resolution = unknownMapping ?
+						TiBankedMemoryAccessInfo.Resolution.UNKNOWN :
+						isUniqueAccess(logicalValues, size, destinations) ?
+							TiBankedMemoryAccessInfo.Resolution.UNIQUE :
+							TiBankedMemoryAccessInfo.Resolution.AMBIGUOUS;
+					TiBankedMemoryAccessInfo.Access access = new TiBankedMemoryAccessInfo.Access(
+						pcodeIndex, operandIndex, kind, size, indirect, resolution,
+						new ArrayList<>(logicalValues.values()), destinations);
+					result.add(access);
+					if (touchesSwitchable) {
+						addMemoryAccessReferences(instruction, access, targets);
+						kinds.add(kind == TiBankedMemoryAccessInfo.Kind.READ ? "read" : "write");
+						if (destinations.isEmpty() && logicalValues.values().size() == 1) {
+							targets.add("unknown mapping for %04X".formatted(
+								logicalValues.values().iterator().next()));
+						}
+					}
+				}
+			}
+			return result;
+		}
+
+		private List<PcodeMemoryAccess> pcodeMemoryAccesses(PcodeOp op) {
+			if (op.getOpcode() == PcodeOp.LOAD && op.getNumInputs() == 2 &&
+				isDefaultMemorySpace(op.getInput(0))) {
+				return List.of(new PcodeMemoryAccess(TiBankedMemoryAccessInfo.Kind.READ,
+					op.getInput(1), null, op.getOutput().getSize(), true));
+			}
+			if (op.getOpcode() == PcodeOp.STORE && op.getNumInputs() == 3 &&
+				isDefaultMemorySpace(op.getInput(0))) {
+				return List.of(new PcodeMemoryAccess(TiBankedMemoryAccessInfo.Kind.WRITE,
+					op.getInput(1), null, op.getInput(2).getSize(), true));
+			}
+			if (isFlowPcode(op.getOpcode())) {
+				return List.of();
+			}
+			List<PcodeMemoryAccess> result = new ArrayList<>();
+			for (Varnode input : op.getInputs()) {
+				if (isDirectDefaultMemory(input)) {
+					result.add(new PcodeMemoryAccess(TiBankedMemoryAccessInfo.Kind.READ, null,
+						AddressValueSet.known((int) input.getOffset(), 2), input.getSize(), false));
+				}
+			}
+			Varnode output = op.getOutput();
+			if (output != null && isDirectDefaultMemory(output)) {
+				result.add(new PcodeMemoryAccess(TiBankedMemoryAccessInfo.Kind.WRITE, null,
+					AddressValueSet.known((int) output.getOffset(), 2), output.getSize(), false));
+			}
+			return result;
+		}
+
+		private boolean isDirectDefaultMemory(Varnode varnode) {
+			return varnode.isAddress() && defaultSpace.equals(varnode.getAddress().getAddressSpace());
+		}
+
+		private static boolean isFlowPcode(int opcode) {
+			return opcode == PcodeOp.BRANCH || opcode == PcodeOp.CBRANCH ||
+				opcode == PcodeOp.BRANCHIND || opcode == PcodeOp.CALL ||
+				opcode == PcodeOp.CALLIND || opcode == PcodeOp.RETURN;
+		}
+
+		private record PcodeMemoryAccess(TiBankedMemoryAccessInfo.Kind kind, Varnode pointer,
+				AddressValueSet logicalValues, int size, boolean indirect) {}
+
+		private boolean isDefaultMemorySpace(Varnode spaceId) {
+			if (!spaceId.isConstant()) {
+				return false;
+			}
+			AddressSpace space = program.getAddressFactory()
+					.getAddressSpace((int) spaceId.getOffset());
+			return defaultSpace.equals(space);
+		}
+
+		private List<Address> mapMemoryByte(int logicalOffset, MapperState state) {
+			int window = logicalOffset / TiCalculatorModel.PAGE_SIZE;
+			Address logical = defaultSpace.getAddress(logicalOffset);
+			if (!isSwitchableWindow(window)) {
+				return List.of(logical);
+			}
+			Set<TiCalculatorModel.Page> pages = state.pages(window);
+			if (pages == null) {
+				return List.of();
+			}
+			List<Address> result = new ArrayList<>();
+			for (TiCalculatorModel.Page page : pages) {
+				Address mapped = overlayAddress(window, page, logical);
+				if (mapped != null) {
+					result.add(mapped);
+				}
+			}
+			return result;
+		}
+
+		private static boolean isUniqueAccess(AddressValueSet logicalValues, int size,
+				List<TiBankedMemoryAccessInfo.ByteDestination> destinations) {
+			if (logicalValues.values().size() != 1 || destinations.size() != size) {
+				return false;
+			}
+			for (int byteOffset = 0; byteOffset < size; byteOffset++) {
+				int candidateOffset = byteOffset;
+				if (destinations.stream()
+						.filter(destination -> destination.byteOffset() == candidateOffset).count() != 1) {
+					return false;
+				}
+			}
+			return true;
+		}
+
+		private int findOperandIndex(Instruction instruction, PcodeOp target,
+				AddressValueSet logicalValues, TiBankedMemoryAccessInfo.Kind kind) {
+			for (Reference reference : instruction.getReferencesFrom()) {
+				RefType type = reference.getReferenceType();
+				if ((kind == TiBankedMemoryAccessInfo.Kind.READ ? type.isRead() : type.isWrite()) &&
+					logicalValues.values().contains((int) reference.getToAddress().getUnsignedOffset())) {
+					return reference.getOperandIndex();
+				}
+			}
+			for (int operand = 0; operand < instruction.getNumOperands(); operand++) {
+				for (PcodeOp candidate : instruction.getPcode(operand)) {
+					if (samePcodeOperation(target, candidate)) {
+						return operand;
+					}
+				}
+			}
+			if (target.getOpcode() == PcodeOp.LOAD || target.getOpcode() == PcodeOp.STORE) {
+				Set<Register> addressRegisters = addressRegisters(instruction, target);
+				for (int operand = 0; operand < instruction.getNumOperands(); operand++) {
+					for (Object object : instruction.getOpObjects(operand)) {
+						if (object instanceof Register operandRegister && addressRegisters.stream()
+								.anyMatch(register -> operandRegister.contains(register) ||
+									register.contains(operandRegister))) {
+							return operand;
+						}
+					}
+				}
+			}
+			return Reference.MNEMONIC;
+		}
+
+		private Set<Register> addressRegisters(Instruction instruction, PcodeOp access) {
+			Map<Varnode, PcodeOp> definitions = new HashMap<>();
+			for (PcodeOp op : instruction.getPcode()) {
+				if (op.getSeqnum().equals(access.getSeqnum())) {
+					break;
+				}
+				if (op.getOutput() != null) {
+					definitions.put(op.getOutput(), op);
+				}
+			}
+			LinkedHashSet<Register> result = new LinkedHashSet<>();
+			collectAddressRegisters(access.getInput(1), definitions, new HashSet<>(), result);
+			return result;
+		}
+
+		private void collectAddressRegisters(Varnode value, Map<Varnode, PcodeOp> definitions,
+				Set<Varnode> visited, Set<Register> result) {
+			if (!visited.add(value)) {
+				return;
+			}
+			Register register = program.getRegister(value);
+			if (register != null) {
+				result.add(register);
+				return;
+			}
+			PcodeOp definition = definitions.get(value);
+			if (definition == null) {
+				return;
+			}
+			for (Varnode input : definition.getInputs()) {
+				collectAddressRegisters(input, definitions, visited, result);
+			}
+		}
+
+		private static boolean samePcodeOperation(PcodeOp first, PcodeOp second) {
+			if (first.getOpcode() != second.getOpcode() ||
+				first.getNumInputs() != second.getNumInputs()) {
+				return false;
+			}
+			if (first.getOpcode() == PcodeOp.LOAD) {
+				return first.getInput(0).equals(second.getInput(0)) &&
+				first.getOutput().getSize() == second.getOutput().getSize();
+			}
+			if (first.getOpcode() == PcodeOp.STORE) {
+				return first.getInput(0).equals(second.getInput(0)) &&
+				first.getInput(2).getSize() == second.getInput(2).getSize();
+			}
+			for (int index = 0; index < first.getNumInputs(); index++) {
+				if (!first.getInput(index).equals(second.getInput(index))) {
+					return false;
+				}
+			}
+			return first.getOutput() == null ? second.getOutput() == null :
+				first.getOutput().equals(second.getOutput());
+		}
+
+		private void addMemoryAccessReferences(Instruction instruction,
+				TiBankedMemoryAccessInfo.Access access, Set<String> targets) {
+			List<Reference> mappedReferences = new ArrayList<>();
+			for (TiBankedMemoryAccessInfo.ByteDestination destination : access.destinations()) {
+				Address mapped = destination.address(program);
+				if (mapped == null || !mapped.getAddressSpace().isOverlaySpace() ||
+					!isSegmentStart(access.destinations(), destination)) {
+					continue;
+				}
+				RefType type = access.kind() == TiBankedMemoryAccessInfo.Kind.READ ?
+					(access.indirect() ? RefType.READ_IND : RefType.READ) :
+					(access.indirect() ? RefType.WRITE_IND : RefType.WRITE);
+				mappedReferences.add(addOverlayReference(instruction, mapped, type,
+					access.operandIndex()));
+				MemoryBlock block = program.getMemory().getBlock(mapped);
+				targets.add("%s:%04X".formatted(block.getName(), destination.logicalAddress()));
+			}
+			if (access.resolution() == TiBankedMemoryAccessInfo.Resolution.UNIQUE &&
+				mappedReferences.size() == 1 && access.destinations().stream()
+					.anyMatch(destination -> destination.byteOffset() == 0 &&
+						destination.address(program).equals(mappedReferences.get(0).getToAddress()))) {
+				references.setPrimary(mappedReferences.get(0), true);
+			}
+		}
+
+		private static boolean isSegmentStart(
+				List<TiBankedMemoryAccessInfo.ByteDestination> destinations,
+				TiBankedMemoryAccessInfo.ByteDestination candidate) {
+			if (candidate.byteOffset() == 0) {
+				return true;
+			}
+			for (TiBankedMemoryAccessInfo.ByteDestination previous : destinations) {
+				if (previous.byteOffset() != candidate.byteOffset() - 1) {
+					continue;
+				}
+				String prefix = previous.addressText();
+				int separator = prefix.lastIndexOf(':');
+				String candidatePrefix = candidate.addressText();
+				int candidateSeparator = candidatePrefix.lastIndexOf(':');
+				if (separator >= 0 && candidateSeparator >= 0 &&
+					prefix.substring(0, separator).equals(candidatePrefix.substring(0, candidateSeparator)) &&
+					candidate.logicalAddress() == ((previous.logicalAddress() + 1) & 0xffff)) {
+					return false;
+				}
+			}
+			return true;
+		}
+
+		private Map<Integer, Set<String>> describeMapperState(MapperState state) {
+			LinkedHashMap<Integer, Set<String>> result = new LinkedHashMap<>();
+			for (int window : model.switchableWindows()) {
+				Set<TiCalculatorModel.Page> pages = state.pages(window);
+				if (pages == null) {
+					result.put(window, Set.of());
+					continue;
+				}
+				LinkedHashSet<String> names = new LinkedHashSet<>();
+				for (TiCalculatorModel.Page page : pages) {
+					names.add((page.ram() ? "RAM_" : "ROM_") + "%02X".formatted(page.number()));
+				}
+				result.put(window, names);
+			}
+			return result;
+		}
+
 		private Reference addOverlayReference(Instruction instruction, Reference original,
 				Address mapped) {
+			return addOverlayReference(instruction, mapped, original.getReferenceType(),
+				original.getOperandIndex());
+		}
+
+		private Reference addOverlayReference(Instruction instruction, Address mapped, RefType type,
+				int operandIndex) {
 			for (Reference existing : instruction.getReferencesFrom()) {
 				if (existing.getToAddress().equals(mapped) &&
-					existing.getReferenceType().equals(original.getReferenceType())) {
+					existing.getReferenceType().equals(type) &&
+					existing.getOperandIndex() == operandIndex) {
 					return existing;
 				}
 			}
 			return references.addMemoryReference(instruction.getMinAddress(), mapped,
-				original.getReferenceType(), SourceType.ANALYSIS, original.getOperandIndex());
+				type, SourceType.ANALYSIS, operandIndex);
 		}
 
 		private Address logicalAddress(Address address) {
@@ -829,23 +1208,68 @@ public class TiBankSwitchAnalyzer extends AbstractAnalyzer {
 		private final Listing listing;
 		private final ReferenceManager references;
 		private final Set<Address> restoreStubEntries;
+		private final TiCalculatorModel model;
+		private final boolean tiOsIyConvention;
+		private final TaskMonitor monitor;
 		private final Map<CallSummaryQuery, ValueSet> callSummaries = new HashMap<>();
+		private final Map<WideAccessQuery, AddressValueSet> wideAddressMemo = new HashMap<>();
+		private final Map<WideQuery, WideMemo> wideRegisterMemo = new HashMap<>();
+		private final Map<FunctionRegisterQuery, Boolean> preservedRegisterMemo = new HashMap<>();
+		private final Map<FunctionRegisterQuery, WideFunctionSummary> wideFunctionSummaries =
+			new HashMap<>();
+		private final Set<Register> summarizedWideRegisters = new HashSet<>();
 		private final Set<CallSummaryQuery> activeCallSummaries = new HashSet<>();
 		private final Deque<Address> functionBoundaries = new ArrayDeque<>();
+		private int nestedResolutions;
 
-		PcodeValueResolver(Program program, Set<Address> restoreStubEntries) {
+		PcodeValueResolver(Program program, Set<Address> restoreStubEntries,
+				TiCalculatorModel model, boolean tiOsIyConvention, TaskMonitor monitor) {
 			this.program = program;
 			listing = program.getListing();
 			references = program.getReferenceManager();
 			this.restoreStubEntries = restoreStubEntries;
+			this.model = model;
+			this.tiOsIyConvention = tiOsIyConvention;
+			this.monitor = monitor;
 		}
 
 		ValueSet resolveBefore(Instruction instruction, Register register) {
-			return resolveBefore(instruction, register, MAX_VALUE_DEPTH, new HashSet<>());
+			if (nestedResolutions >= MAX_NESTED_RESOLUTIONS) {
+				return ValueSet.dynamic();
+			}
+			nestedResolutions++;
+			try {
+				return resolveBefore(instruction, register, MAX_VALUE_DEPTH, new HashSet<>());
+			}
+			finally {
+				nestedResolutions--;
+			}
 		}
 
 		ValueSet resolveAt(Instruction instruction, Varnode varnode, PcodeOp before) {
 			return resolveAt(instruction, varnode, before, MAX_VALUE_DEPTH, new HashSet<>());
+		}
+
+		AddressValueSet resolveAddressAt(Instruction instruction, Varnode varnode,
+				PcodeOp before) {
+			PcodeOp[] ops = instruction.getPcode();
+			int beforeIndex = ops.length;
+			for (int index = 0; index < ops.length; index++) {
+				if (ops[index].getSeqnum().equals(before.getSeqnum())) {
+					beforeIndex = index;
+					break;
+				}
+			}
+			WideAccessQuery query =
+				new WideAccessQuery(instruction.getMinAddress(), varnode, beforeIndex);
+			AddressValueSet cached = wideAddressMemo.get(query);
+			if (cached != null) {
+				return cached;
+			}
+			AddressValueSet result = new WidePcodeEvaluation(instruction, ops, MAX_VALUE_DEPTH,
+				new HashSet<>()).evaluate(varnode, beforeIndex);
+			wideAddressMemo.put(query, result);
+			return result;
 		}
 
 		private ValueSet resolveBefore(Instruction instruction, Register register, int remaining,
@@ -876,6 +1300,376 @@ public class TiBankSwitchAnalyzer extends AbstractAnalyzer {
 			finally {
 				path.remove(query);
 			}
+		}
+
+		private AddressValueSet resolveWideBefore(Instruction instruction, Register register,
+				int remaining, Set<WideQuery> path) {
+			if (remaining <= 0) {
+				return AddressValueSet.unresolved();
+			}
+			WideQuery query = new WideQuery(instruction.getMinAddress(), register);
+			boolean topLevel = path.isEmpty();
+			WideMemo cached = wideRegisterMemo.get(query);
+			if (cached != null && (cached.topLevel() || !topLevel)) {
+				return cached.value();
+			}
+			if (!path.add(query)) {
+				return AddressValueSet.unresolved();
+			}
+			try {
+				List<WideFlowEdge> predecessors = widePredecessors(instruction);
+				AddressValueSet result = externalEntrySeed(instruction, register);
+				for (WideFlowEdge predecessor : predecessors) {
+					AddressValueSet edgeValue = predecessor.callTarget() ?
+						resolveWideBefore(predecessor.instruction(), register, remaining - 1, path) :
+						wideValueAfter(predecessor.instruction(), register, remaining - 1, path);
+					result = result.union(edgeValue);
+				}
+				if (predecessors.isEmpty() && result.isEmpty()) {
+					result = AddressValueSet.unresolved();
+				}
+				if (cached == null || topLevel) {
+					wideRegisterMemo.put(query, new WideMemo(result, topLevel));
+				}
+				return result;
+			}
+			finally {
+				path.remove(query);
+			}
+		}
+
+		private AddressValueSet wideValueAfter(Instruction instruction, Register register,
+				int remaining, Set<WideQuery> path) {
+			if (instruction.getFlowType().isCall()) {
+				AddressValueSet input =
+					resolveWideBefore(instruction, register, remaining, path);
+				return wideFunctionSummaryAtCall(instruction, register).apply(input);
+			}
+			PcodeOp[] ops = instruction.getPcode();
+			for (int index = ops.length - 1; index >= 0; index--) {
+				Varnode output = ops[index].getOutput();
+				Register written = output == null ? null : program.getRegister(output);
+				if (written != null && written.equals(register)) {
+					return new WidePcodeEvaluation(instruction, ops, remaining, path)
+							.evaluate(output, index + 1);
+				}
+			}
+			if (writes(instruction, register)) {
+				return resolveWideFromBytes(instruction, register);
+			}
+			return resolveWideBefore(instruction, register, remaining, path);
+		}
+
+		private WideFunctionSummary wideFunctionSummaryAtCall(Instruction call,
+				Register register) {
+			Address[] flows = call.getFlows();
+			if (flows.length != 1) {
+				return WideFunctionSummary.unknown();
+			}
+			Function function = listing.getFunctionAt(flows[0]);
+			if (function == null) {
+				function = listing.getFunctionContaining(flows[0]);
+			}
+			if (function == null) {
+				return WideFunctionSummary.unknown();
+			}
+			Register iy = program.getRegister("IY");
+			if (!register.equals(iy)) {
+				return preservesRegister(function, register) ? WideFunctionSummary.identity() :
+					WideFunctionSummary.unknown();
+			}
+			ensureWideFunctionSummaries(register);
+			return wideFunctionSummaries.getOrDefault(
+				new FunctionRegisterQuery(function.getEntryPoint(), register),
+				WideFunctionSummary.unknown());
+		}
+
+		private AddressValueSet externalEntrySeed(Instruction instruction, Register register) {
+			Address address = instruction.getMinAddress();
+			if (!program.getSymbolTable().isExternalEntryPoint(address)) {
+				return AddressValueSet.empty();
+			}
+			Register iy = program.getRegister("IY");
+			long offset = address.getUnsignedOffset();
+			boolean restartOrInterrupt = address.getAddressSpace().equals(
+				program.getAddressFactory().getDefaultAddressSpace()) && offset >= 8 &&
+				offset <= 0x38 && (offset & 7) == 0;
+			if (tiOsIyConvention && restartOrInterrupt && register.equals(iy)) {
+				return AddressValueSet.known(model.tiOsIyBase(), register.getMinimumByteSize());
+			}
+			return AddressValueSet.unresolved();
+		}
+
+		private void ensureWideFunctionSummaries(Register register) {
+			if (!summarizedWideRegisters.add(register)) {
+				return;
+			}
+			List<Function> functions = new ArrayList<>();
+			Map<Address, Set<Function>> callers = new HashMap<>();
+			FunctionIterator iterator = program.getFunctionManager().getFunctions(true);
+			while (iterator.hasNext()) {
+				if (monitor.isCancelled()) {
+					return;
+				}
+				Function function = iterator.next();
+				functions.add(function);
+				wideFunctionSummaries.put(
+					new FunctionRegisterQuery(function.getEntryPoint(), register),
+					WideFunctionSummary.unknown());
+				InstructionIterator instructions = listing.getInstructions(function.getBody(), true);
+				while (instructions.hasNext()) {
+					Instruction instruction = instructions.next();
+					if (!instruction.getFlowType().isCall()) {
+						continue;
+					}
+					Address[] flows = instruction.getFlows();
+					if (flows.length == 1) {
+						Function callee = listing.getFunctionAt(flows[0]);
+						if (callee == null) {
+							callee = listing.getFunctionContaining(flows[0]);
+						}
+						if (callee != null) {
+							callers.computeIfAbsent(callee.getEntryPoint(),
+								ignored -> new LinkedHashSet<>()).add(function);
+						}
+					}
+				}
+			}
+
+			ArrayDeque<Function> work = new ArrayDeque<>(functions);
+			Set<Address> queued = new HashSet<>();
+			for (Function function : functions) {
+				queued.add(function.getEntryPoint());
+			}
+			while (!work.isEmpty()) {
+				if (monitor.isCancelled()) {
+					return;
+				}
+				Function function = work.removeFirst();
+				queued.remove(function.getEntryPoint());
+				FunctionRegisterQuery query =
+					new FunctionRegisterQuery(function.getEntryPoint(), register);
+				WideFunctionSummary summary = analyzeWideFunction(function, register);
+				if (summary.equals(wideFunctionSummaries.get(query))) {
+					continue;
+				}
+				wideFunctionSummaries.put(query, summary);
+				for (Function caller : callers.getOrDefault(function.getEntryPoint(), Set.of())) {
+					if (queued.add(caller.getEntryPoint())) {
+						work.add(caller);
+					}
+				}
+			}
+		}
+
+		private WideFunctionSummary analyzeWideFunction(Function function, Register register) {
+			Instruction entry = listing.getInstructionAt(function.getEntryPoint());
+			if (entry == null) {
+				return WideFunctionSummary.unknown();
+			}
+			WideFunctionSummary fast = fastWideFunctionSummary(function, register);
+			if (fast != null) {
+				return fast;
+			}
+			Map<Address, WideRegisterState> inputs = new HashMap<>();
+			ArrayDeque<Instruction> work = new ArrayDeque<>();
+			inputs.put(entry.getMinAddress(), WideRegisterState.entry());
+			work.add(entry);
+			WideAbstractValue returned = null;
+			int visited = 0;
+			while (!work.isEmpty() && visited++ < 16384) {
+				Instruction instruction = work.removeFirst();
+				WideRegisterState before = inputs.get(instruction.getMinAddress());
+				WideRegisterState after = transferWideState(instruction, before, register);
+				String mnemonic = instruction.getMnemonicString().toUpperCase(Locale.ROOT);
+				boolean returns = mnemonic.startsWith("RET");
+				if (returns) {
+					returned = returned == null ? after.value() : returned.merge(after.value());
+				}
+
+				for (Instruction successor : functionSuccessors(function, instruction, returns)) {
+					WideRegisterState previous = inputs.get(successor.getMinAddress());
+					WideRegisterState merged = previous == null ? after : previous.merge(after);
+					if (!merged.equals(previous)) {
+						inputs.put(successor.getMinAddress(), merged);
+						work.add(successor);
+					}
+				}
+			}
+			return returned == null || visited >= 16384 ? WideFunctionSummary.unknown() :
+				WideFunctionSummary.from(returned);
+		}
+
+		private WideFunctionSummary fastWideFunctionSummary(Function function,
+				Register register) {
+			InstructionIterator instructions = listing.getInstructions(function.getBody(), true);
+			while (instructions.hasNext()) {
+				Instruction instruction = instructions.next();
+				if (writesAnyPart(instruction, register)) {
+					return null;
+				}
+				if (instruction.getFlowType().isCall() &&
+					!currentWideFunctionSummary(instruction, register).isIdentity()) {
+					return null;
+				}
+			}
+			return WideFunctionSummary.identity();
+		}
+
+		private WideRegisterState transferWideState(Instruction instruction,
+				WideRegisterState before, Register register) {
+			String mnemonic = instruction.getMnemonicString().toUpperCase(Locale.ROOT);
+			Register operand = registerOperand(instruction, 0);
+			if ("PUSH".equals(mnemonic)) {
+				WideAbstractValue saved = sameRegister(operand, register) ? before.value() :
+					WideAbstractValue.unknown();
+				return before.push(saved);
+			}
+			if ("POP".equals(mnemonic)) {
+				WideRegisterState popped = before.pop();
+				return sameRegister(operand, register) ? popped.withValue(popped.popped()) :
+					popped;
+			}
+			if ("EX".equals(mnemonic) && instruction.toString().toUpperCase(Locale.ROOT)
+					.contains("(SP)") && instructionUsesRegister(instruction, register)) {
+				return before.exchangeTop();
+			}
+
+			WideRegisterState result = before;
+			if (instruction.getFlowType().isCall()) {
+				WideFunctionSummary callee = currentWideFunctionSummary(instruction, register);
+				WideAbstractValue called = callee.apply(before.value());
+				if (instruction.getFlowType().isConditional()) {
+					called = called.merge(before.value());
+				}
+				result = before.withValue(called);
+			}
+			else if (writesAnyPart(instruction, register)) {
+				Integer immediate = "LD".equals(mnemonic) && sameRegister(operand, register) ?
+					scalarOperand(instruction, 1) : null;
+				result = before.withValue(immediate == null ? WideAbstractValue.unknown() :
+					WideAbstractValue.constant(immediate, register.getMinimumByteSize()));
+			}
+
+			Register sp = program.getRegister("SP");
+			if (sp != null && !instruction.getFlowType().isCall() &&
+				!mnemonic.startsWith("RET") && writes(instruction, sp)) {
+				result = result.invalidateStack();
+			}
+			return result;
+		}
+
+		private WideFunctionSummary currentWideFunctionSummary(Instruction call,
+				Register register) {
+			Address[] flows = call.getFlows();
+			if (flows.length != 1) {
+				return WideFunctionSummary.unknown();
+			}
+			Function callee = listing.getFunctionAt(flows[0]);
+			if (callee == null) {
+				callee = listing.getFunctionContaining(flows[0]);
+			}
+			return callee == null ? WideFunctionSummary.unknown() :
+				wideFunctionSummaries.getOrDefault(
+					new FunctionRegisterQuery(callee.getEntryPoint(), register),
+					WideFunctionSummary.unknown());
+		}
+
+		private List<Instruction> functionSuccessors(Function function, Instruction instruction,
+				boolean returns) {
+			LinkedHashMap<Address, Instruction> result = new LinkedHashMap<>();
+			Address fallThrough = instruction.getFallThrough();
+			if (fallThrough != null && (!returns || instruction.getFlowType().isConditional()) &&
+				function.getBody().contains(fallThrough)) {
+				Instruction successor = listing.getInstructionAt(fallThrough);
+				if (successor != null) {
+					result.put(successor.getMinAddress(), successor);
+				}
+			}
+			if (!instruction.getFlowType().isCall() && !returns) {
+				for (Address flow : instruction.getFlows()) {
+					if (!function.getBody().contains(flow)) {
+						continue;
+					}
+					Instruction successor = listing.getInstructionAt(flow);
+					if (successor != null) {
+						result.put(successor.getMinAddress(), successor);
+					}
+				}
+			}
+			return new ArrayList<>(result.values());
+		}
+
+		private static boolean sameRegister(Register first, Register second) {
+			return first != null && second != null &&
+				(first.equals(second) || first.contains(second) || second.contains(first));
+		}
+
+		private static boolean instructionUsesRegister(Instruction instruction,
+				Register register) {
+			for (Object object : instruction.getInputObjects()) {
+				if (object instanceof Register input && sameRegister(input, register)) {
+					return true;
+				}
+			}
+			return false;
+		}
+
+		private AddressValueSet resolveWideFromBytes(Instruction instruction, Register register) {
+			if (register.getMinimumByteSize() == 1) {
+				return AddressValueSet.fromByte(resolveBefore(instruction, register));
+			}
+			if (register.getMinimumByteSize() != 2) {
+				return AddressValueSet.unresolved();
+			}
+			Register low = byteRegister(register, 0);
+			Register high = byteRegister(register, 1);
+			if (low == null || high == null) {
+				return AddressValueSet.unresolved();
+			}
+			return AddressValueSet.combineBytes(resolveBefore(instruction, low),
+				resolveBefore(instruction, high));
+		}
+
+		private static Register byteRegister(Register container, int byteOffset) {
+			if (container.getMinimumByteSize() == 1) {
+				return byteOffset == 0 ? container : null;
+			}
+			int bitOffset = container.getLeastSignificantBitInBaseRegister() + byteOffset * 8;
+			for (Register child : container.getChildRegisters()) {
+				if (child.getBitLength() == 8 &&
+					child.getLeastSignificantBitInBaseRegister() == bitOffset) {
+					return child;
+				}
+			}
+			return null;
+		}
+
+		private List<WideFlowEdge> widePredecessors(Instruction instruction) {
+			LinkedHashMap<WideFlowEdgeKey, WideFlowEdge> result = new LinkedHashMap<>();
+			Address fallFrom = instruction.getFallFrom();
+			if (fallFrom != null) {
+				Instruction predecessor = listing.getInstructionAt(fallFrom);
+				if (predecessor != null) {
+					WideFlowEdge edge = new WideFlowEdge(predecessor, false);
+					result.put(new WideFlowEdgeKey(predecessor.getMinAddress(), false), edge);
+				}
+			}
+			ReferenceIterator iterator = references.getReferencesTo(instruction.getMinAddress());
+			while (iterator.hasNext()) {
+				Reference reference = iterator.next();
+				if (!reference.getReferenceType().isFlow()) {
+					continue;
+				}
+				Instruction predecessor = listing.getInstructionContaining(reference.getFromAddress());
+				if (predecessor != null && predecessor.getMinAddress().getAddressSpace() ==
+						instruction.getMinAddress().getAddressSpace()) {
+					boolean callTarget = reference.getReferenceType().isCall();
+					WideFlowEdge edge = new WideFlowEdge(predecessor, callTarget);
+					result.put(new WideFlowEdgeKey(predecessor.getMinAddress(), callTarget), edge);
+				}
+			}
+			return new ArrayList<>(result.values());
 		}
 
 		private List<Instruction> predecessors(Instruction instruction) {
@@ -987,13 +1781,21 @@ public class TiBankSwitchAnalyzer extends AbstractAnalyzer {
 		}
 
 		private boolean preservesRegister(Function function, Register register) {
+			FunctionRegisterQuery query =
+				new FunctionRegisterQuery(function.getEntryPoint(), register);
+			Boolean cached = preservedRegisterMemo.get(query);
+			if (cached != null) {
+				return cached;
+			}
 			InstructionIterator instructions = listing.getInstructions(function.getBody(), true);
 			while (instructions.hasNext()) {
 				Instruction instruction = instructions.next();
 				if (instruction.getFlowType().isCall() || writes(instruction, register)) {
+					preservedRegisterMemo.put(query, false);
 					return false;
 				}
 			}
+			preservedRegisterMemo.put(query, true);
 			return true;
 		}
 
@@ -1361,6 +2163,96 @@ public class TiBankSwitchAnalyzer extends AbstractAnalyzer {
 			}
 		}
 
+		private final class WidePcodeEvaluation {
+			private final Instruction instruction;
+			private final PcodeOp[] ops;
+			private final int remaining;
+			private final Set<WideQuery> path;
+			private final Map<WidePcodeQuery, AddressValueSet> memo = new HashMap<>();
+			private final Set<WidePcodeQuery> active = new HashSet<>();
+
+			WidePcodeEvaluation(Instruction instruction, PcodeOp[] ops, int remaining,
+					Set<WideQuery> path) {
+				this.instruction = instruction;
+				this.ops = ops;
+				this.remaining = remaining;
+				this.path = path;
+			}
+
+			AddressValueSet evaluate(Varnode varnode, int beforeIndex) {
+				if (varnode.getSize() > 2) {
+					return AddressValueSet.unresolved();
+				}
+				if (varnode.isConstant()) {
+					return AddressValueSet.known((int) varnode.getOffset(), varnode.getSize());
+				}
+				WidePcodeQuery query = new WidePcodeQuery(varnode, beforeIndex);
+				AddressValueSet cached = memo.get(query);
+				if (cached != null) {
+					return cached;
+				}
+				if (!active.add(query)) {
+					return AddressValueSet.unresolved();
+				}
+				try {
+					for (int index = beforeIndex - 1; index >= 0; index--) {
+						if (varnode.equals(ops[index].getOutput())) {
+							AddressValueSet value = evaluateOp(ops[index], index);
+							memo.put(query, value);
+							return value;
+						}
+					}
+					if (varnode.isRegister()) {
+						Register register = program.getRegister(varnode);
+						if (register != null) {
+							return resolveWideBefore(instruction, register, remaining, path);
+						}
+					}
+					return AddressValueSet.unresolved();
+				}
+				finally {
+					active.remove(query);
+				}
+			}
+
+			private AddressValueSet evaluateOp(PcodeOp op, int opIndex) {
+				java.util.function.IntFunction<AddressValueSet> input =
+					index -> evaluate(op.getInput(index), opIndex);
+				int outputSize = op.getOutput() == null ? 2 : op.getOutput().getSize();
+				return switch (op.getOpcode()) {
+					case PcodeOp.COPY -> input.apply(0).resize(outputSize, false);
+					case PcodeOp.INT_ZEXT -> input.apply(0).resize(outputSize, false);
+					case PcodeOp.INT_SEXT -> input.apply(0).resize(outputSize, true);
+					case PcodeOp.INT_ADD -> input.apply(0).combine(input.apply(1),
+						(a, b) -> a + b, outputSize);
+					case PcodeOp.INT_SUB -> input.apply(0).combine(input.apply(1),
+						(a, b) -> a - b, outputSize);
+					case PcodeOp.INT_MULT -> input.apply(0).combine(input.apply(1),
+						(a, b) -> a * b, outputSize);
+					case PcodeOp.INT_AND -> input.apply(0).combine(input.apply(1),
+						(a, b) -> a & b, outputSize);
+					case PcodeOp.INT_OR -> input.apply(0).combine(input.apply(1),
+						(a, b) -> a | b, outputSize);
+					case PcodeOp.INT_XOR -> input.apply(0).combine(input.apply(1),
+						(a, b) -> a ^ b, outputSize);
+					case PcodeOp.INT_LEFT -> input.apply(0).combine(input.apply(1),
+						(a, b) -> a << (b & 0x1f), outputSize);
+					case PcodeOp.INT_RIGHT -> input.apply(0).combine(input.apply(1),
+						(a, b) -> a >>> (b & 0x1f), outputSize);
+					case PcodeOp.INT_SRIGHT -> input.apply(0).signedCombine(input.apply(1),
+						(a, b) -> a >> (b & 0x1f), op.getInput(0).getSize(), outputSize);
+					case PcodeOp.INT_NEGATE -> input.apply(0).map(value -> ~value, outputSize);
+					case PcodeOp.INT_2COMP -> input.apply(0).map(value -> -value, outputSize);
+					case PcodeOp.PIECE -> AddressValueSet.piece(input.apply(0),
+						input.apply(1), op.getInput(1).getSize(), outputSize);
+					case PcodeOp.SUBPIECE -> op.getInput(1).isConstant() ?
+						input.apply(0).subpiece((int) op.getInput(1).getOffset(), outputSize) :
+						AddressValueSet.unresolved();
+					default -> AddressValueSet.unresolved();
+				};
+			}
+		}
+
 		private String describePcodeAddress(Instruction instruction, Varnode address,
 				PcodeOp before) {
 			Map<Varnode, PcodeOp> definitions = new HashMap<>();
@@ -1397,13 +2289,285 @@ public class TiBankSwitchAnalyzer extends AbstractAnalyzer {
 			}
 			return false;
 		}
+
+		private static boolean writesAnyPart(Instruction instruction, Register register) {
+			for (Object object : instruction.getResultObjects()) {
+				if (object instanceof Register result &&
+					(result.contains(register) || register.contains(result))) {
+					return true;
+				}
+			}
+			return false;
+		}
 	}
 
 	private record Query(Address address, Register register) {}
+	private record WideQuery(Address address, Register register) {}
+	private record WideMemo(AddressValueSet value, boolean topLevel) {}
+	private record WideFlowEdge(Instruction instruction, boolean callTarget) {}
+	private record WideFlowEdgeKey(Address address, boolean callTarget) {}
+	private record WidePcodeQuery(Varnode varnode, int beforeIndex) {}
+	private record WideAccessQuery(Address address, Varnode varnode, int beforeIndex) {}
 	private record PcodeQuery(Varnode varnode, int beforeIndex, int byteOffset) {}
 	private record StackQuery(Address address, Register register, int stackDepth) {}
 	private record CallSummaryQuery(Address entry, Register register) {}
+	private record FunctionRegisterQuery(Address entry, Register register) {}
 	private enum RestoreKind { NONE, SAVED, ENTRY }
+
+	private enum WideAbstractKind { INPUT, CONSTANT, UNKNOWN }
+
+	private record WideAbstractValue(WideAbstractKind kind, AddressValueSet constants) {
+		static WideAbstractValue input() {
+			return new WideAbstractValue(WideAbstractKind.INPUT, AddressValueSet.empty());
+		}
+
+		static WideAbstractValue constant(int value, int size) {
+			return new WideAbstractValue(WideAbstractKind.CONSTANT,
+				AddressValueSet.known(value, size));
+		}
+
+		static WideAbstractValue constant(AddressValueSet values) {
+			return values.unknown() ? unknown() :
+				new WideAbstractValue(WideAbstractKind.CONSTANT, values);
+		}
+
+		static WideAbstractValue unknown() {
+			return new WideAbstractValue(WideAbstractKind.UNKNOWN,
+				AddressValueSet.unresolved());
+		}
+
+		WideAbstractValue merge(WideAbstractValue other) {
+			if (equals(other)) {
+				return this;
+			}
+			if (kind == WideAbstractKind.CONSTANT && other.kind == WideAbstractKind.CONSTANT) {
+				return constant(constants.union(other.constants));
+			}
+			return unknown();
+		}
+	}
+
+	private record WideFunctionSummary(WideAbstractKind kind, AddressValueSet constants) {
+		static WideFunctionSummary identity() {
+			return new WideFunctionSummary(WideAbstractKind.INPUT, AddressValueSet.empty());
+		}
+
+		static WideFunctionSummary unknown() {
+			return new WideFunctionSummary(WideAbstractKind.UNKNOWN,
+				AddressValueSet.unresolved());
+		}
+
+		static WideFunctionSummary from(WideAbstractValue value) {
+			return new WideFunctionSummary(value.kind(), value.constants());
+		}
+
+		boolean isIdentity() {
+			return kind == WideAbstractKind.INPUT;
+		}
+
+		AddressValueSet apply(AddressValueSet input) {
+			return switch (kind) {
+				case INPUT -> input;
+				case CONSTANT -> constants;
+				case UNKNOWN -> AddressValueSet.unresolved();
+			};
+		}
+
+		WideAbstractValue apply(WideAbstractValue input) {
+			return switch (kind) {
+				case INPUT -> input;
+				case CONSTANT -> WideAbstractValue.constant(constants);
+				case UNKNOWN -> WideAbstractValue.unknown();
+			};
+		}
+	}
+
+	private record WideRegisterState(WideAbstractValue value,
+			List<WideAbstractValue> stack, boolean stackKnown, WideAbstractValue popped) {
+		WideRegisterState {
+			stack = List.copyOf(stack);
+		}
+
+		static WideRegisterState entry() {
+			return new WideRegisterState(WideAbstractValue.input(), List.of(), true,
+				WideAbstractValue.unknown());
+		}
+
+		WideRegisterState withValue(WideAbstractValue newValue) {
+			return new WideRegisterState(newValue, stack, stackKnown, popped);
+		}
+
+		WideRegisterState push(WideAbstractValue saved) {
+			if (!stackKnown) {
+				return this;
+			}
+			ArrayList<WideAbstractValue> values = new ArrayList<>(stack);
+			values.add(saved);
+			return new WideRegisterState(value, values, true, popped);
+		}
+
+		WideRegisterState pop() {
+			if (!stackKnown || stack.isEmpty()) {
+				return new WideRegisterState(value, List.of(), false,
+					WideAbstractValue.unknown());
+			}
+			ArrayList<WideAbstractValue> values = new ArrayList<>(stack);
+			WideAbstractValue top = values.remove(values.size() - 1);
+			return new WideRegisterState(value, values, true, top);
+		}
+
+		WideRegisterState exchangeTop() {
+			if (!stackKnown || stack.isEmpty()) {
+				return new WideRegisterState(WideAbstractValue.unknown(), List.of(), false,
+					WideAbstractValue.unknown());
+			}
+			ArrayList<WideAbstractValue> values = new ArrayList<>(stack);
+			WideAbstractValue top = values.set(values.size() - 1, value);
+			return new WideRegisterState(top, values, true, popped);
+		}
+
+		WideRegisterState invalidateStack() {
+			return new WideRegisterState(value, List.of(), false, popped);
+		}
+
+		WideRegisterState merge(WideRegisterState other) {
+			WideAbstractValue mergedValue = value.merge(other.value);
+			if (!stackKnown || !other.stackKnown || stack.size() != other.stack.size()) {
+				return new WideRegisterState(mergedValue, List.of(), false,
+					WideAbstractValue.unknown());
+			}
+			ArrayList<WideAbstractValue> mergedStack = new ArrayList<>(stack.size());
+			for (int index = 0; index < stack.size(); index++) {
+				mergedStack.add(stack.get(index).merge(other.stack.get(index)));
+			}
+			return new WideRegisterState(mergedValue, mergedStack, true,
+				popped.merge(other.popped));
+		}
+	}
+
+	private record AddressValueSet(Set<Integer> values, boolean unknown, int size) {
+		AddressValueSet {
+			int mask = mask(size);
+			LinkedHashSet<Integer> normalized = values.stream()
+					.map(value -> value & mask)
+					.collect(java.util.stream.Collectors.toCollection(LinkedHashSet::new));
+			if (normalized.size() > MAX_VALUES) {
+				normalized.clear();
+				unknown = true;
+			}
+			values = Collections.unmodifiableSet(normalized);
+		}
+
+		static AddressValueSet empty() {
+			return new AddressValueSet(Set.of(), false, 2);
+		}
+
+		static AddressValueSet unresolved() {
+			return new AddressValueSet(Set.of(), true, 2);
+		}
+
+		static AddressValueSet known(int value, int size) {
+			return new AddressValueSet(Set.of(value), false, size);
+		}
+
+		boolean isEmpty() {
+			return values.isEmpty() && !unknown;
+		}
+
+		static AddressValueSet fromByte(ValueSet value) {
+			Set<Integer> candidates = value.referenceValues();
+			return new AddressValueSet(candidates,
+				value.hasUnlistedPossibilities() || candidates.isEmpty(), 1);
+		}
+
+		static AddressValueSet combineBytes(ValueSet low, ValueSet high) {
+			Set<Integer> lows = low.referenceValues();
+			Set<Integer> highs = high.referenceValues();
+			LinkedHashSet<Integer> result = new LinkedHashSet<>();
+			for (int highByte : highs) {
+				for (int lowByte : lows) {
+					result.add(((highByte & 0xff) << 8) | (lowByte & 0xff));
+				}
+			}
+			boolean unknown = low.hasUnlistedPossibilities() || high.hasUnlistedPossibilities() ||
+				lows.isEmpty() || highs.isEmpty();
+			return new AddressValueSet(result, unknown, 2);
+		}
+
+		AddressValueSet union(AddressValueSet other) {
+			if (values.isEmpty() && !unknown) {
+				return other;
+			}
+			if (other.values.isEmpty() && !other.unknown) {
+				return this;
+			}
+			LinkedHashSet<Integer> result = new LinkedHashSet<>(values);
+			result.addAll(other.values);
+			return new AddressValueSet(result, unknown || other.unknown, Math.max(size, other.size));
+		}
+
+		AddressValueSet resize(int newSize, boolean signed) {
+			if (newSize > 2) {
+				return unresolved();
+			}
+			LinkedHashSet<Integer> result = new LinkedHashSet<>();
+			for (int value : values) {
+				int resized = value;
+				if (signed && newSize > size) {
+					int signBit = 1 << (size * 8 - 1);
+					if ((value & signBit) != 0) {
+						resized |= ~mask(size);
+					}
+				}
+				result.add(resized);
+			}
+			return new AddressValueSet(result, unknown, newSize);
+		}
+
+		AddressValueSet combine(AddressValueSet other,
+				java.util.function.IntBinaryOperator operation, int outputSize) {
+			LinkedHashSet<Integer> result = new LinkedHashSet<>();
+			for (int left : values) {
+				for (int right : other.values) {
+					result.add(operation.applyAsInt(left, right));
+				}
+			}
+			return new AddressValueSet(result, unknown || other.unknown, outputSize);
+		}
+
+		AddressValueSet signedCombine(AddressValueSet other,
+				java.util.function.IntBinaryOperator operation, int inputSize, int outputSize) {
+			LinkedHashSet<Integer> result = new LinkedHashSet<>();
+			int signBit = 1 << (inputSize * 8 - 1);
+			for (int left : values) {
+				int signedLeft = (left & signBit) == 0 ? left : left | ~mask(inputSize);
+				for (int right : other.values) {
+					result.add(operation.applyAsInt(signedLeft, right));
+				}
+			}
+			return new AddressValueSet(result, unknown || other.unknown, outputSize);
+		}
+
+		AddressValueSet map(java.util.function.IntUnaryOperator operation, int outputSize) {
+			return new AddressValueSet(values.stream().map(operation::applyAsInt)
+					.collect(java.util.stream.Collectors.toCollection(LinkedHashSet::new)), unknown,
+				outputSize);
+		}
+
+		static AddressValueSet piece(AddressValueSet high, AddressValueSet low, int lowSize,
+				int outputSize) {
+			return high.combine(low, (highValue, lowValue) ->
+				(highValue << (lowSize * 8)) | lowValue, outputSize);
+		}
+
+		AddressValueSet subpiece(int byteOffset, int outputSize) {
+			return map(value -> value >>> (byteOffset * 8), outputSize);
+		}
+
+		private static int mask(int size) {
+			return size >= 4 ? -1 : (1 << (size * 8)) - 1;
+		}
+	}
 
 	private record ValueSet(Set<Integer> values, int knownMask, int knownValue,
 			boolean implicitValues, Set<String> origins, Set<Integer> savedBankPorts,

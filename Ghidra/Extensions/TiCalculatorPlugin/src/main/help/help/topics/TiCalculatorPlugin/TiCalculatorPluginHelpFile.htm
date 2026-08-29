@@ -65,6 +65,29 @@
     restoring it. Restart and interrupt entry points use unknown switchable
     pages because an interrupt preserves the runtime mapping.</P>
 
+    <P>Every direct or computed RAM-space p-code access reached by the analyzer
+    is also stored in the persistent <TT>TI Banked Memory Accesses</TT>
+    instruction property. The public
+    <TT>TiBankedMemoryAnalysis.getAccessInfo</TT> API reports logical address
+    candidates, mapper state, resolution quality, and byte-level physical
+    destinations. Byte-level results preserve accesses crossing a 16 KiB
+    window boundary or wrapping from <TT>ffff</TT> to <TT>0000</TT>. Ambiguous
+    and unknown accesses remain queryable even when no single Ghidra reference
+    can represent them.</P>
+
+    <P>Register-indirect recovery distinguishes entry into a called function
+    from return to its caller. IY additionally uses interprocedural
+    register-transfer summaries, preserving it across nested calls,
+    constant-returning helpers, and balanced <TT>PUSH</TT>/<TT>POP</TT>
+    save/restore sequences. The <B>TI-OS IY recovery</B> option defaults to
+    <TT>Auto-detect TI-OS</TT>, which requires a matching disassembled
+    <TT>LD IY,flags</TT> initialization before seeding the official TI-OS IY
+    flags base at restart and interrupt entries. <TT>Proof only</TT> disables
+    that ABI seed, and <TT>Assume TI-OS ABI</TT> enables it explicitly. Reset
+    itself leaves IY unknown. If IY's logical address is known while mapper
+    state is not, the instruction property retains the logical address without
+    inventing a physical overlay destination.</P>
+
     <P><IMG src="help/shared/note.png" border="0">TI-73, TI-Nspire's TI-84 Plus
     mode, and eZ80-based TI-84 Plus CE models are outside the current loader
     scope.</P>

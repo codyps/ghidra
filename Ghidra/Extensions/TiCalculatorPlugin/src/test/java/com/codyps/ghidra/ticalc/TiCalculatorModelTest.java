@@ -104,6 +104,20 @@ public class TiCalculatorModelTest {
 	}
 
 	@Test
+	public void recordsOfficialTiOsIyFlagBasesSeparatelyFromResetState() {
+		assertEquals(0xe301, TiCalculatorModel.TI81.tiOsIyBase());
+		assertEquals(0x8528, TiCalculatorModel.TI82.tiOsIyBase());
+		assertEquals(0x8567, TiCalculatorModel.TI83.tiOsIyBase());
+		assertEquals(0x8346, TiCalculatorModel.TI85.tiOsIyBase());
+		assertEquals(0xc3e5, TiCalculatorModel.TI86.tiOsIyBase());
+		for (TiCalculatorModel model : List.of(TiCalculatorModel.TI83P,
+			TiCalculatorModel.TI84P, TiCalculatorModel.TI83PSE,
+			TiCalculatorModel.TI84PSE)) {
+			assertEquals(model.displayName(), 0x89f0, model.tiOsIyBase());
+		}
+	}
+
+	@Test
 	public void overlayNamesIdentifyLogicalWindowAndPhysicalPage() {
 		assertEquals("WIN1_ROM_0A",
 			TiCalculatorLoader.overlayName(1, TiCalculatorModel.rom(10)));

@@ -45,6 +45,27 @@ restoring it. Restart and interrupt entry points begin with unknown switchable
 pages because interrupt acceptance preserves whichever pages were active at
 runtime, rather than resetting them.
 
+Every direct or computed RAM-space p-code access reached by the analyzer is also
+stored in the persistent `TI Banked Memory Accesses` instruction property. The
+public `TiBankedMemoryAnalysis.getAccessInfo` API reports the logical address
+candidates, mapper state, resolution quality, and byte-level physical
+destinations. Byte-level results preserve accesses that cross a 16 KiB window
+boundary or wrap from `ffff` to `0000`; ambiguous and unknown accesses remain
+queryable even when no single Ghidra reference can represent them.
+
+Register-indirect address recovery distinguishes call-target edges from call
+returns. IY additionally uses interprocedural register-transfer summaries, so
+nested preserving calls, constant-returning helpers, and values saved and
+restored with balanced `PUSH`/`POP` operations retain their pointer value. The
+`TI-OS IY recovery` analyzer option defaults to `Auto-detect TI-OS`: the analyzer
+requires a disassembled `LD IY,flags` initialization matching the calculator
+family before applying the official TI-OS flags-base ABI at restart and
+interrupt entries. `Proof only` disables that ABI seed, while `Assume TI-OS ABI`
+enables it explicitly. Z80 reset itself always leaves IY unknown. A recovered
+logical IY address remains useful when mapper state is unknown; in that case the
+property records the logical address but does not invent a physical overlay
+destination.
+
 TI-81's 8 KiB RAM mirror is represented with a byte-mapped block. The flash
 models use their reset-time top-of-flash map and expose ports 4 through 7 with
 model-specific ROM/RAM page decoding. TI-73, TI-Nspire's TI-84 Plus mode, and

@@ -99,6 +99,22 @@ enum TiCalculatorModel {
 		};
 	}
 
+	/**
+	 * Conventional IY base used by the official TI operating system for its flag bytes.
+	 * This is an OS ABI property, not a Z80 reset-state or hardware property; callers must
+	 * separately establish that the loaded image follows the TI-OS convention.
+	 */
+	int tiOsIyBase() {
+		return switch (this) {
+			case TI81 -> 0xe301;
+			case TI82 -> 0x8528;
+			case TI83 -> 0x8567;
+			case TI85 -> 0x8346;
+			case TI86 -> 0xc3e5;
+			case TI83P, TI84P, TI83PSE, TI84PSE -> 0x89f0;
+		};
+	}
+
 	List<BankSelection> decodeBankWrite(int port, int value) {
 		port = normalizeBankPort(port);
 		value &= 0xff;
