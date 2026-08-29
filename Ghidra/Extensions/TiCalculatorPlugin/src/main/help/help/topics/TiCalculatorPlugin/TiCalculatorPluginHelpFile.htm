@@ -62,21 +62,26 @@
     originating in overlay code are normalized as well, including accesses to
     a different switchable window. A call that may change mapping invalidates
     the affected state unless its function is recognized as preserving or
-    restoring it. Restart and interrupt entry points use unknown switchable
-    pages because an interrupt preserves the runtime mapping.</P>
+    restoring it. Restart and interrupt entry points use a symbolic entry
+    mapping because an interrupt preserves the runtime mapping. An unresolved
+    banked flow therefore does not retain a misleading concrete reference into
+    the reset-mapped page.</P>
 
     <P>Every direct or computed RAM-space p-code access reached by the analyzer
     is also stored in the persistent <TT>TI Banked Memory Accesses</TT>
     instruction property. The public
     <TT>TiBankedMemoryAnalysis.getAccessInfo</TT> API reports logical address
-    candidates, mapper state, resolution quality, and byte-level physical
-    destinations. Byte-level results preserve accesses crossing a 16 KiB
+    candidates, mapper state, access role, unresolved reason, and byte-level
+    physical destinations. Relational mapper values are reported as
+    <TT>$entry</TT> or <TT>$saved</TT>, and access roles distinguish ordinary
+    memory, explicit stack, and control-stack traffic. Byte-level results
+    preserve accesses crossing a 16 KiB
     window boundary or wrapping from <TT>ffff</TT> to <TT>0000</TT>. Ambiguous
     and unknown accesses remain queryable even when no single Ghidra reference
     can represent them.</P>
 
     <P>Register-indirect recovery distinguishes entry into a called function
-    from return to its caller. IY additionally uses interprocedural
+    from return to its caller. Wide registers use interprocedural
     register-transfer summaries, preserving it across nested calls,
     constant-returning helpers, and balanced <TT>PUSH</TT>/<TT>POP</TT>
     save/restore sequences. The <B>TI-OS IY recovery</B> option defaults to

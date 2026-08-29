@@ -64,6 +64,8 @@ public class TiCalculatorFullRomAnalysisTest extends AbstractGhidraHeadedIntegra
 		long unknownImplicitAddressAccesses = 0;
 		long unknownOperandAddressAccesses = 0;
 		long unknownMappingAccesses = 0;
+		long unknownMemoryAccesses = 0;
+		long unknownStackAccesses = 0;
 		long indirectAccesses = 0;
 		long resolvedIndirectAccesses = 0;
 		long crossBoundaryAccesses = 0;
@@ -72,6 +74,8 @@ public class TiCalculatorFullRomAnalysisTest extends AbstractGhidraHeadedIntegra
 		List<String> errorExamples = new ArrayList<>();
 		Map<String, Long> unknownOperandKinds = new TreeMap<>();
 		Map<String, Long> unknownImplicitKinds = new TreeMap<>();
+		Map<TiBankedMemoryAccessInfo.Reason, Long> unresolvedReasons =
+			new EnumMap<>(TiBankedMemoryAccessInfo.Reason.class);
 		for (Path rom : roms) {
 			System.out.println("TI full ROM analysis image: " + rom);
 			try (LoadResults<Program> results = ProgramLoader.builder()
@@ -153,6 +157,13 @@ public class TiCalculatorFullRomAnalysisTest extends AbstractGhidraHeadedIntegra
 									case AMBIGUOUS -> ambiguousAccesses++;
 									case UNKNOWN -> {
 										unknownAccesses++;
+										unresolvedReasons.merge(access.reason(), 1L, Long::sum);
+										if (access.role() == TiBankedMemoryAccessInfo.Role.MEMORY) {
+											unknownMemoryAccesses++;
+										}
+										else {
+											unknownStackAccesses++;
+										}
 										if (access.logicalAddresses().isEmpty()) {
 											unknownAddressAccesses++;
 							if (access.operandIndex() == Reference.MNEMONIC) {
@@ -218,13 +229,15 @@ public class TiCalculatorFullRomAnalysisTest extends AbstractGhidraHeadedIntegra
 				"overlayInstructions=%d overlayFlowReferences=%d structuredInstructions=%d " +
 				"structuredAccesses=%d unique=%d ambiguous=%d unknown=%d " +
 				"unknownAddress=%d unknownImplicit=%d unknownOperand=%d unknownMapping=%d " +
+				"unknownMemory=%d unknownStack=%d " +
 				"indirect=%d " +
 				"resolvedIndirect=%d crossBoundary=%d%n",
 			roms.size(), instructions, functions, errors, bankWrites, dynamicBankWrites,
 			restoredBankWrites, bankedAccesses, overlayInstructions, overlayFlowReferences,
 			structuredAccessInstructions, structuredAccesses, uniqueAccesses, ambiguousAccesses,
 			unknownAccesses, unknownAddressAccesses, unknownImplicitAddressAccesses,
-			unknownOperandAddressAccesses, unknownMappingAccesses, indirectAccesses,
+			unknownOperandAddressAccesses, unknownMappingAccesses, unknownMemoryAccesses,
+			unknownStackAccesses, indirectAccesses,
 			resolvedIndirectAccesses, crossBoundaryAccesses);
 		for (String example : dynamicExamples) {
 			System.out.println("TI dynamic bank write: " + example);
@@ -234,6 +247,7 @@ public class TiCalculatorFullRomAnalysisTest extends AbstractGhidraHeadedIntegra
 		}
 		System.out.println("TI unknown operand kinds: " + unknownOperandKinds);
 		System.out.println("TI unknown implicit kinds: " + unknownImplicitKinds);
+		System.out.println("TI unresolved reasons: " + unresolvedReasons);
 		for (String example : errorExamples) {
 			System.out.println("TI analysis error: " + example);
 		}

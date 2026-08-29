@@ -41,20 +41,24 @@ references and `TI banked` comments; a unique overlay reference is made primary,
 and reachable ROM overlay targets are disassembled. This applies to references
 made by overlay-resident code as well as reset-map code. Mapper-changing callees
 invalidate the affected state unless they are recognized as preserving or
-restoring it. Restart and interrupt entry points begin with unknown switchable
-pages because interrupt acceptance preserves whichever pages were active at
-runtime, rather than resetting them.
+restoring it. Restart and interrupt entry points begin with a symbolic entry
+mapping because interrupt acceptance preserves whichever pages were active at
+runtime, rather than resetting them. Consequently, unresolved banked flows do
+not retain a misleading concrete reference into the reset-mapped page.
 
 Every direct or computed RAM-space p-code access reached by the analyzer is also
 stored in the persistent `TI Banked Memory Accesses` instruction property. The
 public `TiBankedMemoryAnalysis.getAccessInfo` API reports the logical address
-candidates, mapper state, resolution quality, and byte-level physical
-destinations. Byte-level results preserve accesses that cross a 16 KiB window
+candidates, mapper state, access role, unresolved reason, and byte-level
+physical destinations. Mapper states use `$entry` or `$saved` for relational
+values that are known to be restored but are not concrete pages. Access roles
+separate ordinary memory from explicit stack and control-stack traffic.
+Byte-level results preserve accesses that cross a 16 KiB window
 boundary or wrap from `ffff` to `0000`; ambiguous and unknown accesses remain
 queryable even when no single Ghidra reference can represent them.
 
 Register-indirect address recovery distinguishes call-target edges from call
-returns. IY additionally uses interprocedural register-transfer summaries, so
+returns. Wide registers use interprocedural register-transfer summaries, so
 nested preserving calls, constant-returning helpers, and values saved and
 restored with balanced `PUSH`/`POP` operations retain their pointer value. The
 `TI-OS IY recovery` analyzer option defaults to `Auto-detect TI-OS`: the analyzer

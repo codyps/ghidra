@@ -527,34 +527,83 @@ public class TiBankSwitchAnalyzer extends AbstractAnalyzer {
 		}
 	}
 
-	private record MapperState(Map<Integer, Set<TiCalculatorModel.Page>> pages) {
+	private enum SymbolicMapping { ENTRY, SAVED }
+
+	private record MapperValue(Set<TiCalculatorModel.Page> pages,
+			Set<SymbolicMapping> symbolic) {
+		MapperValue {
+			pages = Set.copyOf(pages);
+			symbolic = Set.copyOf(symbolic);
+		}
+
+		static MapperValue concrete(TiCalculatorModel.Page page) {
+			return new MapperValue(Set.of(page), Set.of());
+		}
+
+		static MapperValue symbolic(SymbolicMapping value) {
+			return new MapperValue(Set.of(), Set.of(value));
+		}
+
+		MapperValue merge(MapperValue other) {
+			LinkedHashSet<TiCalculatorModel.Page> mergedPages = new LinkedHashSet<>(pages);
+			mergedPages.addAll(other.pages);
+			LinkedHashSet<SymbolicMapping> mergedSymbolic = new LinkedHashSet<>(symbolic);
+			mergedSymbolic.addAll(other.symbolic);
+			if (mergedPages.size() + mergedSymbolic.size() > MAX_VALUES) {
+				return null;
+			}
+			return new MapperValue(mergedPages, mergedSymbolic);
+		}
+	}
+
+	private record MapperState(Map<Integer, MapperValue> mappings,
+			Map<Integer, MapperValue> entryMappings) {
 		MapperState {
-			Map<Integer, Set<TiCalculatorModel.Page>> copy = new HashMap<>();
-			pages.forEach((window, values) -> copy.put(window, Set.copyOf(values)));
-			pages = Map.copyOf(copy);
+			mappings = Map.copyOf(mappings);
+			entryMappings = Map.copyOf(entryMappings);
 		}
 
 		static MapperState reset(TiCalculatorModel model) {
-			Map<Integer, Set<TiCalculatorModel.Page>> pages = new HashMap<>();
+			Map<Integer, MapperValue> mappings = new HashMap<>();
 			for (int window : model.switchableWindows()) {
-				pages.put(window, Set.of(model.resetPage(window)));
+				mappings.put(window, MapperValue.concrete(model.resetPage(window)));
 			}
-			return new MapperState(pages);
+			return new MapperState(mappings, mappings);
 		}
 
-		static MapperState unknown() {
-			return new MapperState(Map.of());
+		static MapperState entry(TiCalculatorModel model) {
+			Map<Integer, MapperValue> mappings = new HashMap<>();
+			for (int window : model.switchableWindows()) {
+				mappings.put(window, MapperValue.symbolic(SymbolicMapping.ENTRY));
+			}
+			return new MapperState(mappings, mappings);
 		}
 
 		Set<TiCalculatorModel.Page> pages(int window) {
-			return pages.get(window);
+			MapperValue mapping = mappings.get(window);
+			return mapping == null ? null : mapping.pages();
+		}
+
+		Set<SymbolicMapping> symbolic(int window) {
+			MapperValue mapping = mappings.get(window);
+			return mapping == null ? Set.of() : mapping.symbolic();
 		}
 
 		MapperState apply(BankWriteEffect effect, TiCalculatorModel model) {
-			if (effect.restoreKind() != RestoreKind.NONE || effect.selections().isEmpty()) {
+			if (effect.restoreKind() != RestoreKind.NONE) {
+				if (effect.restoreKind() == RestoreKind.ENTRY) {
+					return new MapperState(entryMappings, entryMappings);
+				}
+				Map<Integer, MapperValue> result = new HashMap<>(mappings);
+				for (int window : model.switchableWindows()) {
+					result.put(window, MapperValue.symbolic(SymbolicMapping.SAVED));
+				}
+				return new MapperState(result, entryMappings);
+			}
+			if (effect.selections().isEmpty()) {
 				return invalidate(model.switchableWindows());
 			}
-			Map<Integer, Set<TiCalculatorModel.Page>> result = new HashMap<>(pages);
+			Map<Integer, MapperValue> result = new HashMap<>(mappings);
 			Map<Integer, LinkedHashSet<TiCalculatorModel.Page>> selected = new HashMap<>();
 			for (TiCalculatorModel.BankSelection selection : effect.selections()) {
 				selected.computeIfAbsent(selection.window(), ignored -> new LinkedHashSet<>())
@@ -562,38 +611,44 @@ public class TiBankSwitchAnalyzer extends AbstractAnalyzer {
 			}
 			selected.forEach((window, values) -> {
 				if (values.size() <= MAX_VALUES) {
-					result.put(window, Set.copyOf(values));
+					result.put(window, new MapperValue(values, Set.of()));
 				}
 				else {
 					result.remove(window);
 				}
 			});
-			return new MapperState(result);
+			return new MapperState(result, entryMappings);
 		}
 
 		MapperState invalidate(int[] windows) {
-			Map<Integer, Set<TiCalculatorModel.Page>> result = new HashMap<>(pages);
+			Map<Integer, MapperValue> result = new HashMap<>(mappings);
 			for (int window : windows) {
 				result.remove(window);
 			}
-			return new MapperState(result);
+			return new MapperState(result, entryMappings);
 		}
 
 		MapperState merge(MapperState other, TiCalculatorModel model) {
-			Map<Integer, Set<TiCalculatorModel.Page>> result = new HashMap<>();
+			return new MapperState(mergeMappings(mappings, other.mappings, model),
+				mergeMappings(entryMappings, other.entryMappings, model));
+		}
+
+		private static Map<Integer, MapperValue> mergeMappings(
+				Map<Integer, MapperValue> leftMappings,
+				Map<Integer, MapperValue> rightMappings, TiCalculatorModel model) {
+			Map<Integer, MapperValue> result = new HashMap<>();
 			for (int window : model.switchableWindows()) {
-				Set<TiCalculatorModel.Page> left = pages.get(window);
-				Set<TiCalculatorModel.Page> right = other.pages.get(window);
+				MapperValue left = leftMappings.get(window);
+				MapperValue right = rightMappings.get(window);
 				if (left == null || right == null) {
 					continue;
 				}
-				LinkedHashSet<TiCalculatorModel.Page> merged = new LinkedHashSet<>(left);
-				merged.addAll(right);
-				if (merged.size() <= MAX_VALUES) {
-					result.put(window, Set.copyOf(merged));
+				MapperValue merged = left.merge(right);
+				if (merged != null) {
+					result.put(window, merged);
 				}
 			}
-			return new MapperState(result);
+			return result;
 		}
 	}
 
@@ -633,7 +688,7 @@ public class TiBankSwitchAnalyzer extends AbstractAnalyzer {
 			seed(defaultSpace.getAddress(model.resetProgramCounter()), MapperState.reset(model));
 			for (int vector = 0; vector <= 0x38; vector += 8) {
 				if (vector != model.resetProgramCounter()) {
-					seed(defaultSpace.getAddress(vector), MapperState.unknown());
+					seed(defaultSpace.getAddress(vector), MapperState.entry(model));
 				}
 			}
 
@@ -732,7 +787,7 @@ public class TiBankSwitchAnalyzer extends AbstractAnalyzer {
 			int window = (int) (logical.getUnsignedOffset() / TiCalculatorModel.PAGE_SIZE);
 			Set<TiCalculatorModel.Page> pages = state.pages(window);
 			if (pages == null || !isSwitchableWindow(window)) {
-				return List.of(target);
+				return isSwitchableWindow(window) ? List.of() : List.of(target);
 			}
 			List<Address> result = new ArrayList<>();
 			for (TiCalculatorModel.Page page : pages) {
@@ -741,7 +796,7 @@ public class TiBankSwitchAnalyzer extends AbstractAnalyzer {
 					result.add(mapped);
 				}
 			}
-			return result.isEmpty() ? List.of(target) : result;
+			return result;
 		}
 
 		private void annotateReferences(Instruction instruction, MapperState state) {
@@ -759,28 +814,30 @@ public class TiBankSwitchAnalyzer extends AbstractAnalyzer {
 				if (!isSwitchableWindow(window)) {
 					continue;
 				}
+				RefType type = reference.getReferenceType();
 				Set<TiCalculatorModel.Page> pages = state.pages(window);
-				if (pages == null) {
-					continue;
-				}
 				List<Reference> mappedReferences = new ArrayList<>();
-				for (TiCalculatorModel.Page page : pages) {
-					Address mapped = overlayAddress(window, page, logical);
-					if (mapped == null) {
-						continue;
-					}
-					mappedReferences.add(addOverlayReference(instruction, reference, mapped));
-					MemoryBlock block = program.getMemory().getBlock(mapped);
-					targets.add("%s:%04X".formatted(block.getName(),
-						logical.getUnsignedOffset()));
-					if (reference.getReferenceType().isFlow()) {
+				if (pages != null) {
+					for (TiCalculatorModel.Page page : pages) {
+						Address mapped = overlayAddress(window, page, logical);
+						if (mapped == null) {
+							continue;
+						}
+						mappedReferences.add(addOverlayReference(instruction, reference, mapped));
+						MemoryBlock block = program.getMemory().getBlock(mapped);
+						targets.add("%s:%04X".formatted(block.getName(),
+							logical.getUnsignedOffset()));
 						disassembleOverlayTarget(mapped);
 					}
+				}
+				if ((reference.getSource() == SourceType.DEFAULT ||
+					reference.getSource() == SourceType.ANALYSIS) &&
+					reference.getToAddress().getAddressSpace().equals(defaultSpace)) {
+					references.delete(reference);
 				}
 				if (mappedReferences.size() == 1) {
 					references.setPrimary(mappedReferences.get(0), true);
 				}
-				RefType type = reference.getReferenceType();
 				if (type.isCall()) {
 					kinds.add("call");
 				}
@@ -812,7 +869,7 @@ public class TiBankSwitchAnalyzer extends AbstractAnalyzer {
 			PcodeOp[] ops = instruction.getPcode();
 			for (int pcodeIndex = 0; pcodeIndex < ops.length; pcodeIndex++) {
 				PcodeOp op = ops[pcodeIndex];
-				for (PcodeMemoryAccess pcodeAccess : pcodeMemoryAccesses(op)) {
+				for (PcodeMemoryAccess pcodeAccess : pcodeMemoryAccesses(instruction, op)) {
 					TiBankedMemoryAccessInfo.Kind kind = pcodeAccess.kind();
 					int size = pcodeAccess.size();
 					AddressValueSet logicalValues = pcodeAccess.logicalValues() != null ?
@@ -821,7 +878,9 @@ public class TiBankSwitchAnalyzer extends AbstractAnalyzer {
 					int operandIndex = findOperandIndex(instruction, op, logicalValues, kind);
 					boolean indirect = pcodeAccess.indirect();
 					List<TiBankedMemoryAccessInfo.ByteDestination> destinations = new ArrayList<>();
-					boolean unknownMapping = logicalValues.unknown();
+					boolean pointerUnknown = logicalValues.unknown();
+					boolean unknownMapping = pointerUnknown;
+					boolean symbolicMapping = false;
 					boolean touchesSwitchable = false;
 					for (int logicalStart : logicalValues.values()) {
 						for (int byteOffset = 0; byteOffset < size; byteOffset++) {
@@ -833,6 +892,7 @@ public class TiBankSwitchAnalyzer extends AbstractAnalyzer {
 							List<Address> mapped = mapMemoryByte(logicalOffset, state);
 							if (mapped.isEmpty()) {
 								unknownMapping = true;
+								symbolicMapping |= !state.symbolic(window).isEmpty();
 								continue;
 							}
 							for (Address address : mapped) {
@@ -846,8 +906,30 @@ public class TiBankSwitchAnalyzer extends AbstractAnalyzer {
 						isUniqueAccess(logicalValues, size, destinations) ?
 							TiBankedMemoryAccessInfo.Resolution.UNIQUE :
 							TiBankedMemoryAccessInfo.Resolution.AMBIGUOUS;
+					TiBankedMemoryAccessInfo.Reason reason;
+					if (logicalValues.values().isEmpty()) {
+						reason = TiBankedMemoryAccessInfo.Reason.UNKNOWN_POINTER;
+					}
+					else if (pointerUnknown) {
+						reason = TiBankedMemoryAccessInfo.Reason.PARTIAL_POINTER;
+					}
+					else if (symbolicMapping) {
+						reason = TiBankedMemoryAccessInfo.Reason.SYMBOLIC_MAPPER;
+					}
+					else if (resolution == TiBankedMemoryAccessInfo.Resolution.UNKNOWN) {
+						reason = TiBankedMemoryAccessInfo.Reason.UNKNOWN_MAPPER;
+					}
+					else if (resolution == TiBankedMemoryAccessInfo.Resolution.AMBIGUOUS) {
+						reason = logicalValues.values().size() > 1 ?
+							TiBankedMemoryAccessInfo.Reason.MULTIPLE_POINTERS :
+							TiBankedMemoryAccessInfo.Reason.MULTIPLE_MAPPINGS;
+					}
+					else {
+						reason = TiBankedMemoryAccessInfo.Reason.NONE;
+					}
 					TiBankedMemoryAccessInfo.Access access = new TiBankedMemoryAccessInfo.Access(
-						pcodeIndex, operandIndex, kind, size, indirect, resolution,
+						pcodeIndex, operandIndex, kind, pcodeAccess.role(), size, indirect,
+						resolution, reason,
 						new ArrayList<>(logicalValues.values()), destinations);
 					result.add(access);
 					if (touchesSwitchable) {
@@ -863,16 +945,17 @@ public class TiBankSwitchAnalyzer extends AbstractAnalyzer {
 			return result;
 		}
 
-		private List<PcodeMemoryAccess> pcodeMemoryAccesses(PcodeOp op) {
+		private List<PcodeMemoryAccess> pcodeMemoryAccesses(Instruction instruction, PcodeOp op) {
+			TiBankedMemoryAccessInfo.Role role = accessRole(instruction);
 			if (op.getOpcode() == PcodeOp.LOAD && op.getNumInputs() == 2 &&
 				isDefaultMemorySpace(op.getInput(0))) {
 				return List.of(new PcodeMemoryAccess(TiBankedMemoryAccessInfo.Kind.READ,
-					op.getInput(1), null, op.getOutput().getSize(), true));
+					role, op.getInput(1), null, op.getOutput().getSize(), true));
 			}
 			if (op.getOpcode() == PcodeOp.STORE && op.getNumInputs() == 3 &&
 				isDefaultMemorySpace(op.getInput(0))) {
 				return List.of(new PcodeMemoryAccess(TiBankedMemoryAccessInfo.Kind.WRITE,
-					op.getInput(1), null, op.getInput(2).getSize(), true));
+					role, op.getInput(1), null, op.getInput(2).getSize(), true));
 			}
 			if (isFlowPcode(op.getOpcode())) {
 				return List.of();
@@ -880,16 +963,32 @@ public class TiBankSwitchAnalyzer extends AbstractAnalyzer {
 			List<PcodeMemoryAccess> result = new ArrayList<>();
 			for (Varnode input : op.getInputs()) {
 				if (isDirectDefaultMemory(input)) {
-					result.add(new PcodeMemoryAccess(TiBankedMemoryAccessInfo.Kind.READ, null,
-						AddressValueSet.known((int) input.getOffset(), 2), input.getSize(), false));
+					result.add(new PcodeMemoryAccess(TiBankedMemoryAccessInfo.Kind.READ, role,
+						null, AddressValueSet.known((int) input.getOffset(), 2),
+						input.getSize(), false));
 				}
 			}
 			Varnode output = op.getOutput();
 			if (output != null && isDirectDefaultMemory(output)) {
-				result.add(new PcodeMemoryAccess(TiBankedMemoryAccessInfo.Kind.WRITE, null,
-					AddressValueSet.known((int) output.getOffset(), 2), output.getSize(), false));
+				result.add(new PcodeMemoryAccess(TiBankedMemoryAccessInfo.Kind.WRITE, role,
+					null, AddressValueSet.known((int) output.getOffset(), 2),
+					output.getSize(), false));
 			}
 			return result;
+		}
+
+		private static TiBankedMemoryAccessInfo.Role accessRole(Instruction instruction) {
+			String mnemonic = instruction.getMnemonicString().toUpperCase(Locale.ROOT);
+			if (instruction.getFlowType().isCall() || mnemonic.startsWith("RET") ||
+				mnemonic.startsWith("RST")) {
+				return TiBankedMemoryAccessInfo.Role.CONTROL_STACK;
+			}
+			if ("PUSH".equals(mnemonic) || "POP".equals(mnemonic) ||
+				("EX".equals(mnemonic) && instruction.toString().toUpperCase(Locale.ROOT)
+						.contains("(SP)"))) {
+				return TiBankedMemoryAccessInfo.Role.STACK;
+			}
+			return TiBankedMemoryAccessInfo.Role.MEMORY;
 		}
 
 		private boolean isDirectDefaultMemory(Varnode varnode) {
@@ -902,7 +1001,8 @@ public class TiBankSwitchAnalyzer extends AbstractAnalyzer {
 				opcode == PcodeOp.CALLIND || opcode == PcodeOp.RETURN;
 		}
 
-		private record PcodeMemoryAccess(TiBankedMemoryAccessInfo.Kind kind, Varnode pointer,
+		private record PcodeMemoryAccess(TiBankedMemoryAccessInfo.Kind kind,
+				TiBankedMemoryAccessInfo.Role role, Varnode pointer,
 				AddressValueSet logicalValues, int size, boolean indirect) {}
 
 		private boolean isDefaultMemorySpace(Varnode spaceId) {
@@ -1095,6 +1195,9 @@ public class TiBankSwitchAnalyzer extends AbstractAnalyzer {
 				LinkedHashSet<String> names = new LinkedHashSet<>();
 				for (TiCalculatorModel.Page page : pages) {
 					names.add((page.ram() ? "RAM_" : "ROM_") + "%02X".formatted(page.number()));
+				}
+				for (SymbolicMapping symbolic : state.symbolic(window)) {
+					names.add(symbolic == SymbolicMapping.ENTRY ? "$entry" : "$saved");
 				}
 				result.put(window, names);
 			}
@@ -1372,11 +1475,6 @@ public class TiBankSwitchAnalyzer extends AbstractAnalyzer {
 			}
 			if (function == null) {
 				return WideFunctionSummary.unknown();
-			}
-			Register iy = program.getRegister("IY");
-			if (!register.equals(iy)) {
-				return preservesRegister(function, register) ? WideFunctionSummary.identity() :
-					WideFunctionSummary.unknown();
 			}
 			ensureWideFunctionSummaries(register);
 			return wideFunctionSummaries.getOrDefault(

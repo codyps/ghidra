@@ -90,6 +90,10 @@ public class TiBankSwitchAnalyzerTest extends AbstractGhidraHeadedIntegrationTes
 		assertEquals(1, loadInfo.accesses().size());
 		assertEquals(TiBankedMemoryAccessInfo.Resolution.UNIQUE,
 			loadInfo.accesses().get(0).resolution());
+		assertEquals(TiBankedMemoryAccessInfo.Role.MEMORY,
+			loadInfo.accesses().get(0).role());
+		assertEquals(TiBankedMemoryAccessInfo.Reason.NONE,
+			loadInfo.accesses().get(0).reason());
 		assertEquals(List.of(0x4010), loadInfo.accesses().get(0).logicalAddresses());
 
 		Instruction call = program.getListing().getInstructionAt(start.add(7));
@@ -239,8 +243,23 @@ public class TiBankSwitchAnalyzerTest extends AbstractGhidraHeadedIntegrationTes
 				.orElseThrow().accesses().get(0);
 		assertTrue(access.indirect());
 		assertEquals(TiBankedMemoryAccessInfo.Resolution.UNKNOWN, access.resolution());
+		assertEquals(TiBankedMemoryAccessInfo.Role.MEMORY, access.role());
+		assertEquals(TiBankedMemoryAccessInfo.Reason.UNKNOWN_POINTER, access.reason());
 		assertTrue(access.logicalAddresses().isEmpty());
 		assertTrue(access.destinations().isEmpty());
+	}
+
+	@Test
+	public void distinguishesStackAndControlStackPcodeAccesses() throws Exception {
+		Address start = installCode(new byte[] { (byte) 0xe5, (byte) 0xc9 }, "TI-86");
+		analyze(start, 2);
+
+		var push = TiBankedMemoryAnalysis.getAccessInfo(program, start).orElseThrow();
+		assertTrue(push.accesses().stream()
+			.anyMatch(access -> access.role() == TiBankedMemoryAccessInfo.Role.STACK));
+		var ret = TiBankedMemoryAnalysis.getAccessInfo(program, start.add(1)).orElseThrow();
+		assertTrue(ret.accesses().stream()
+			.anyMatch(access -> access.role() == TiBankedMemoryAccessInfo.Role.CONTROL_STACK));
 	}
 
 	@Test
@@ -342,10 +361,40 @@ public class TiBankSwitchAnalyzerTest extends AbstractGhidraHeadedIntegrationTes
 			.anyMatch(reference -> reference.getToAddress().getAddressSpace().isOverlaySpace()));
 		TiBankedMemoryAccessInfo info =
 			TiBankedMemoryAnalysis.getAccessInfo(program, load.getMinAddress()).orElseThrow();
-		assertTrue(info.mapperState().get(1).isEmpty());
+		assertEquals(Set.of("$entry"), info.mapperState().get(1));
 		assertEquals(TiBankedMemoryAccessInfo.Resolution.UNKNOWN,
 			info.accesses().get(0).resolution());
+		assertEquals(TiBankedMemoryAccessInfo.Reason.SYMBOLIC_MAPPER,
+			info.accesses().get(0).reason());
 		assertEquals(List.of(0x4010), info.accesses().get(0).logicalAddresses());
+	}
+
+	@Test
+	public void doesNotKeepConcreteFlowForSymbolicInterruptBank() throws Exception {
+		AddressSpace space = program.getAddressFactory().getDefaultAddressSpace();
+		Address start = space.getAddress(0);
+		byte[] bytes = new byte[0x3c];
+		bytes[0x38] = (byte) 0xcd;
+		bytes[0x39] = 0;
+		bytes[0x3a] = 0x40;
+		bytes[0x3b] = (byte) 0xc9;
+		var code = program.getMemory().createInitializedBlock("RESET_WIN0_ROM_00", start,
+			bytes.length, (byte) 0, TaskMonitor.DUMMY, false);
+		code.setExecute(true);
+		code.putBytes(start, bytes);
+		program.getMemory().createInitializedBlock("RESET_WIN1_ROM_00",
+			space.getAddress(0x4000), 0x4000, (byte) 0xff, TaskMonitor.DUMMY, false);
+		program.getOptions(Program.PROGRAM_INFO)
+			.setString(TiCalculatorLoader.MODEL_PROPERTY, "TI-86");
+		AddressSet vector = new AddressSet(start.add(0x38), start.add(0x3b));
+		assertTrue(new DisassembleCommand(vector, vector).applyTo(program));
+		assertTrue(new TiBankSwitchAnalyzer().added(program, vector, TaskMonitor.DUMMY,
+			new MessageLog()));
+
+		Instruction call = program.getListing().getInstructionAt(start.add(0x38));
+		assertFalse(Arrays.stream(call.getReferencesFrom())
+			.anyMatch(reference -> reference.getToAddress().equals(space.getAddress(0x4000))));
+		assertNull(program.getListing().getInstructionAt(space.getAddress(0x4000)));
 	}
 
 	@Test
@@ -363,6 +412,9 @@ public class TiBankSwitchAnalyzerTest extends AbstractGhidraHeadedIntegrationTes
 		Instruction load = program.getListing().getInstructionAt(start.add(8));
 		assertFalse(java.util.Arrays.stream(load.getReferencesFrom())
 			.anyMatch(reference -> reference.getToAddress().getAddressSpace().isOverlaySpace()));
+		var access = TiBankedMemoryAnalysis.getAccessInfo(program, load.getMinAddress())
+				.orElseThrow().accesses().get(0);
+		assertEquals(TiBankedMemoryAccessInfo.Reason.UNKNOWN_MAPPER, access.reason());
 	}
 
 	@Test
@@ -774,6 +826,25 @@ public class TiBankSwitchAnalyzerTest extends AbstractGhidraHeadedIntegrationTes
 		var access = TiBankedMemoryAnalysis.getAccessInfo(program, start.add(3))
 				.orElseThrow().accesses().get(0);
 		assertEquals(List.of(0x1235), access.logicalAddresses());
+	}
+
+	@Test
+	public void propagatesConstantHlReturnedByCallee() throws Exception {
+		byte[] bytes = new byte[0x15];
+		byte[] caller = { (byte) 0xcd, 0x10, 0x00, 0x7e, (byte) 0xc9 };
+		byte[] callee = { 0x21, 0x34, 0x12, (byte) 0xc9 };
+		System.arraycopy(caller, 0, bytes, 0, caller.length);
+		System.arraycopy(callee, 0, bytes, 0x10, callee.length);
+		Address start = installCode(bytes, "TI-86");
+		AddressSet codeSet = new AddressSet(start, start.add(bytes.length - 1));
+		assertTrue(new DisassembleCommand(codeSet, codeSet).applyTo(program));
+		assertTrue(new CreateFunctionCmd(start.add(0x10)).applyTo(program));
+		assertTrue(new TiBankSwitchAnalyzer().added(program, codeSet, TaskMonitor.DUMMY,
+			new MessageLog()));
+
+		var access = TiBankedMemoryAnalysis.getAccessInfo(program, start.add(3))
+				.orElseThrow().accesses().get(0);
+		assertEquals(List.of(0x1234), access.logicalAddresses());
 	}
 
 	@Test
