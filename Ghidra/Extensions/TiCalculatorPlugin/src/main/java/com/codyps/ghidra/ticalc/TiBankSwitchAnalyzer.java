@@ -26,6 +26,7 @@ import ghidra.program.disassemble.Disassembler;
 import ghidra.program.model.lang.*;
 import ghidra.program.model.listing.*;
 import ghidra.program.model.mem.*;
+import ghidra.program.model.pcode.*;
 import ghidra.program.model.scalar.Scalar;
 import ghidra.program.model.symbol.*;
 import ghidra.util.exception.CancelledException;
@@ -73,8 +74,8 @@ public class TiBankSwitchAnalyzer extends AbstractAnalyzer {
 		}
 
 		Set<Address> restoreStubEntries = discoverRestoreStubs(program, model, monitor, log);
-		BackwardValueResolver resolver =
-			new BackwardValueResolver(program, restoreStubEntries);
+		PcodeValueResolver resolver =
+			new PcodeValueResolver(program, restoreStubEntries);
 		Map<Address, BankWriteEffect> bankWriteEffects = new HashMap<>();
 		// Rebuild the complete effect map on each invocation. Overlay disassembly can cause
 		// the instruction analyzer to be reinvoked with only the newly defined address set;
@@ -82,12 +83,18 @@ public class TiBankSwitchAnalyzer extends AbstractAnalyzer {
 		InstructionIterator instructions = program.getListing().getInstructions(true);
 		for (Instruction instruction : instructions) {
 			monitor.checkCancelled();
-			if (!isOutputInstruction(instruction)) {
+			List<PcodeOp> outputs = ioStores(program, instruction);
+			if (outputs.isEmpty()) {
 				continue;
 			}
 			clearPreviousMarkup(program, instruction);
 
-			ValueSet ports = outputPorts(program, instruction, resolver);
+			ValueSet ports = ValueSet.empty();
+			ValueSet values = ValueSet.empty();
+			for (PcodeOp output : outputs) {
+				ports = ports.union(resolver.resolveAt(instruction, output.getInput(1), output));
+				values = values.union(resolver.resolveAt(instruction, output.getInput(2), output));
+			}
 			List<Integer> bankPorts = ports.referenceValues().stream()
 				.filter(model::isBankControlPort)
 				.sorted()
@@ -96,7 +103,6 @@ public class TiBankSwitchAnalyzer extends AbstractAnalyzer {
 				continue;
 			}
 
-			ValueSet values = outputValues(program, instruction, resolver);
 			boolean ti83SplitRestore =
 				isTi83SplitMappingRestore(program, instruction, model);
 			if (ti83SplitRestore) {
@@ -123,41 +129,24 @@ public class TiBankSwitchAnalyzer extends AbstractAnalyzer {
 		return true;
 	}
 
-	private static boolean isOutputInstruction(Instruction instruction) {
-		return switch (instruction.getMnemonicString().toUpperCase(Locale.ROOT)) {
-			case "OUT", "OUTI", "OUTD", "OTIR", "OTDR" -> true;
-			default -> false;
-		};
-	}
-
-	private static ValueSet outputPorts(Program program, Instruction instruction,
-			BackwardValueResolver resolver) {
-		if ("OUT".equalsIgnoreCase(instruction.getMnemonicString())) {
-			Integer immediate = scalarOperand(instruction, 0);
-			if (immediate != null) {
-				return ValueSet.known(immediate);
+	private static List<PcodeOp> ioStores(Program program, Instruction instruction) {
+		AddressSpace io = program.getAddressFactory().getAddressSpace("io");
+		if (io == null) {
+			return List.of();
+		}
+		List<PcodeOp> result = new ArrayList<>();
+		for (PcodeOp op : instruction.getPcode()) {
+			if (op.getOpcode() != PcodeOp.STORE || op.getNumInputs() != 3 ||
+				!op.getInput(0).isConstant()) {
+				continue;
+			}
+			AddressSpace storeSpace = program.getAddressFactory()
+					.getAddressSpace((int) op.getInput(0).getOffset());
+			if (io.equals(storeSpace)) {
+				result.add(op);
 			}
 		}
-		Register portRegister = program.getRegister("C");
-		return portRegister == null ? ValueSet.dynamic() :
-			resolver.resolveBefore(instruction, portRegister);
-	}
-
-	private static ValueSet outputValues(Program program, Instruction instruction,
-			BackwardValueResolver resolver) {
-		if (!"OUT".equalsIgnoreCase(instruction.getMnemonicString())) {
-			return ValueSet.memorySource("runtime byte (HL)");
-		}
-		Integer immediate = scalarOperand(instruction, 1);
-		if (immediate != null) {
-			return ValueSet.known(immediate);
-		}
-		Register valueRegister = registerOperand(instruction, 1);
-		if (valueRegister == null) {
-			valueRegister = program.getRegister("A");
-		}
-		return valueRegister == null ? ValueSet.dynamic() :
-			resolver.resolveBefore(instruction, valueRegister);
+		return result;
 	}
 
 	private static Integer scalarOperand(Instruction instruction, int operand) {
@@ -388,7 +377,7 @@ public class TiBankSwitchAnalyzer extends AbstractAnalyzer {
 				}
 				return;
 			}
-			if (isOutputInstruction(next)) {
+			if (!ioStores(program, next).isEmpty()) {
 				return;
 			}
 		}
@@ -806,7 +795,7 @@ public class TiBankSwitchAnalyzer extends AbstractAnalyzer {
 			while (instructions.hasNext()) {
 				monitor.checkCancelled();
 				Instruction instruction = instructions.next();
-				if (isOutputInstruction(instruction)) {
+				if (!ioStores(program, instruction).isEmpty()) {
 					continue;
 				}
 				String comment = instruction.getComment(CommentType.EOL);
@@ -835,7 +824,7 @@ public class TiBankSwitchAnalyzer extends AbstractAnalyzer {
 		}
 	}
 
-	private static final class BackwardValueResolver {
+	private static final class PcodeValueResolver {
 		private final Program program;
 		private final Listing listing;
 		private final ReferenceManager references;
@@ -844,7 +833,7 @@ public class TiBankSwitchAnalyzer extends AbstractAnalyzer {
 		private final Set<CallSummaryQuery> activeCallSummaries = new HashSet<>();
 		private final Deque<Address> functionBoundaries = new ArrayDeque<>();
 
-		BackwardValueResolver(Program program, Set<Address> restoreStubEntries) {
+		PcodeValueResolver(Program program, Set<Address> restoreStubEntries) {
 			this.program = program;
 			listing = program.getListing();
 			references = program.getReferenceManager();
@@ -853,6 +842,10 @@ public class TiBankSwitchAnalyzer extends AbstractAnalyzer {
 
 		ValueSet resolveBefore(Instruction instruction, Register register) {
 			return resolveBefore(instruction, register, MAX_VALUE_DEPTH, new HashSet<>());
+		}
+
+		ValueSet resolveAt(Instruction instruction, Varnode varnode, PcodeOp before) {
+			return resolveAt(instruction, varnode, before, MAX_VALUE_DEPTH, new HashSet<>());
 		}
 
 		private ValueSet resolveBefore(Instruction instruction, Register register, int remaining,
@@ -921,20 +914,6 @@ public class TiBankSwitchAnalyzer extends AbstractAnalyzer {
 
 			String mnemonic = predecessor.getMnemonicString().toUpperCase(Locale.ROOT);
 			Register destination = registerOperand(predecessor, 0);
-			if ("IN".equals(mnemonic) && destination != null &&
-				destination.contains(register)) {
-				Integer immediatePort = scalarOperand(predecessor, 1);
-				if (immediatePort != null) {
-					return ValueSet.savedBank(immediatePort);
-				}
-				Register portRegister = program.getRegister("C");
-				if (portRegister != null) {
-					ValueSet ports = resolveBefore(predecessor, portRegister, remaining, path);
-					return ValueSet.savedBanks(ports.referenceValues(),
-						ports.hasUnlistedPossibilities());
-				}
-				return ValueSet.dynamic();
-			}
 			if ("POP".equals(mnemonic) && destination != null &&
 				destination.contains(register)) {
 				return resolvePoppedValue(predecessor, register);
@@ -943,26 +922,11 @@ public class TiBankSwitchAnalyzer extends AbstractAnalyzer {
 				if (isMemoryOperand(predecessor, 1)) {
 					return resolveMemoryLoad(predecessor, register, destination);
 				}
-				Integer scalar = scalarOperand(predecessor, 1);
-				if (scalar != null) {
-					int shift = register.getLeastSignificantBitInBaseRegister() -
-						destination.getLeastSignificantBitInBaseRegister();
-					int mask = (1 << Math.min(register.getBitLength(), 8)) - 1;
-					return ValueSet.known((scalar >> shift) & mask);
-				}
-				Register source = registerOperand(predecessor, 1);
-				if (source != null && destination.equals(register) &&
-					source.getBitLength() == register.getBitLength()) {
-					return resolveBefore(predecessor, source, remaining, path);
-				}
-				return ValueSet.dynamic();
 			}
 
-			if (register.getName().equalsIgnoreCase("A")) {
-				ValueSet transformed = transformAccumulator(predecessor, mnemonic, remaining, path);
-				if (transformed != null) {
-					return transformed;
-				}
+			ValueSet pcodeValue = pcodeValueAfter(predecessor, register, remaining, path);
+			if (pcodeValue != null) {
+				return pcodeValue;
 			}
 			if (writes(predecessor, register)) {
 				return ValueSet.dynamic();
@@ -1110,7 +1074,7 @@ public class TiBankSwitchAnalyzer extends AbstractAnalyzer {
 				if (current.getFlowType().isTerminal()) {
 					return sawOutput;
 				}
-				if (isOutputInstruction(current)) {
+				if (!ioStores(program, current).isEmpty()) {
 					if (sawOutput) {
 						return false;
 					}
@@ -1195,62 +1159,234 @@ public class TiBankSwitchAnalyzer extends AbstractAnalyzer {
 			return false;
 		}
 
-		private ValueSet transformAccumulator(Instruction instruction, String mnemonic,
+		private ValueSet resolveAt(Instruction instruction, Varnode target, PcodeOp before,
 				int remaining, Set<Query> path) {
-			Register accumulator = program.getRegister("A");
-			if (accumulator == null || !writes(instruction, accumulator)) {
-				return null;
+			PcodeOp[] ops = instruction.getPcode();
+			int beforeIndex = ops.length;
+			for (int index = 0; index < ops.length; index++) {
+				if (ops[index].getSeqnum().equals(before.getSeqnum())) {
+					beforeIndex = index;
+					break;
+				}
 			}
-			Register source = registerOperand(instruction,
-				instruction.getNumOperands() == 1 ? 0 : 1);
-			Integer scalar = scalarOperand(instruction,
-				instruction.getNumOperands() == 1 ? 0 : 1);
-			if (("XOR".equals(mnemonic) || "SUB".equals(mnemonic)) && source != null &&
-				source.equals(accumulator)) {
-				return ValueSet.known(0);
-			}
-			ValueSet before = resolveBefore(instruction, accumulator, remaining, path);
-			return switch (mnemonic) {
-				case "AND" -> source != null && source.equals(accumulator) ? before :
-					applyOperand(before, source, scalar, instruction, remaining, path, (a, b) -> a & b);
-				case "OR" -> source != null && source.equals(accumulator) ? before :
-					applyOperand(before, source, scalar, instruction, remaining, path, (a, b) -> a | b);
-				case "XOR" -> applyOperand(before, source, scalar, instruction, remaining, path,
-					(a, b) -> a ^ b);
-				case "ADD" -> applyOperand(before, source, scalar, instruction, remaining, path,
-					(a, b) -> a + b);
-				case "SUB" -> applyOperand(before, source, scalar, instruction, remaining, path,
-					(a, b) -> a - b);
-				case "INC" -> before.map(value -> value + 1);
-				case "DEC" -> before.map(value -> value - 1);
-				case "CPL" -> before.map(value -> ~value);
-				case "NEG" -> before.map(value -> -value);
-				case "SLA" -> before.map(value -> value << 1);
-				case "SRA" -> before.map(value -> (byte) value >> 1);
-				case "SRL" -> before.map(value -> value >>> 1);
-				case "RLCA" -> before.map(value -> (value << 1) | (value >>> 7));
-				case "RRCA" -> before.map(value -> (value >>> 1) | (value << 7));
-				case "RES", "SET" -> transformBit(before, instruction, "SET".equals(mnemonic));
-				default -> null;
-			};
+			return new PcodeEvaluation(instruction, ops, remaining, path)
+				.evaluate(target, beforeIndex);
 		}
 
-		private ValueSet applyOperand(ValueSet left, Register source, Integer scalar,
-				Instruction instruction, int remaining, Set<Query> path,
-				java.util.function.IntBinaryOperator operation) {
-			ValueSet right = scalar != null ? ValueSet.known(scalar) : source != null ?
-				resolveBefore(instruction, source, remaining, path) : ValueSet.dynamic();
-			return left.combine(right, operation);
+		private ValueSet pcodeValueAfter(Instruction instruction, Register register,
+				int remaining, Set<Query> path) {
+			PcodeOp[] ops = instruction.getPcode();
+			Varnode result = null;
+			int resultIndex = -1;
+			for (int index = 0; index < ops.length; index++) {
+				PcodeOp op = ops[index];
+				Varnode output = op.getOutput();
+				if (output == null) {
+					continue;
+				}
+				Register written = program.getRegister(output);
+				if (written != null && written.contains(register)) {
+					result = output;
+					resultIndex = index;
+				}
+			}
+			return result == null ? null :
+				new PcodeEvaluation(instruction, ops, remaining, path)
+					.evaluate(result, resultIndex + 1,
+						registerByteOffset(program.getRegister(result), register));
 		}
 
-		private ValueSet transformBit(ValueSet before, Instruction instruction, boolean set) {
-			Integer bit = scalarOperand(instruction, 0);
-			Register target = registerOperand(instruction, 1);
-			if (bit == null || target == null || !"A".equalsIgnoreCase(target.getName())) {
-				return ValueSet.dynamic();
+		private static int registerByteOffset(Register container, Register register) {
+			if (container == null || register == null) {
+				return 0;
 			}
-			int mask = 1 << bit;
-			return before.map(value -> set ? value | mask : value & ~mask);
+			int bitOffset = register.getLeastSignificantBitInBaseRegister() -
+				container.getLeastSignificantBitInBaseRegister();
+			return Math.max(0, bitOffset / 8);
+		}
+
+		private final class PcodeEvaluation {
+			private final Instruction instruction;
+			private final PcodeOp[] ops;
+			private final int remaining;
+			private final Set<Query> path;
+			private final Map<PcodeQuery, ValueSet> memo = new HashMap<>();
+			private final Map<PcodeQuery, ValueSet> inputs = new HashMap<>();
+			private final Set<PcodeQuery> active = new HashSet<>();
+
+			PcodeEvaluation(Instruction instruction, PcodeOp[] ops, int remaining,
+					Set<Query> path) {
+				this.instruction = instruction;
+				this.ops = ops;
+				this.remaining = remaining;
+				this.path = path;
+			}
+
+			ValueSet evaluate(Varnode varnode, int beforeIndex) {
+				return evaluate(varnode, beforeIndex, 0);
+			}
+
+			ValueSet evaluate(Varnode varnode, int beforeIndex, int byteOffset) {
+				if (varnode.isConstant()) {
+					return ValueSet.known((int) (varnode.getOffset() >>> (byteOffset * 8)));
+				}
+				if (byteOffset < 0 || byteOffset >= varnode.getSize()) {
+					return ValueSet.dynamic();
+				}
+				PcodeQuery query = new PcodeQuery(varnode, beforeIndex, byteOffset);
+				ValueSet cached = memo.get(query);
+				if (cached != null) {
+					return cached;
+				}
+				if (!active.add(query)) {
+					return ValueSet.dynamic();
+				}
+				try {
+					for (int index = beforeIndex - 1; index >= 0; index--) {
+						if (varnode.equals(ops[index].getOutput())) {
+							ValueSet value = evaluateOp(ops[index], index, byteOffset);
+							memo.put(query, value);
+							return value;
+						}
+					}
+					if (varnode.isRegister()) {
+						Register register = program.getRegister(varnode);
+						if (register != null) {
+							register = byteRegister(register, byteOffset);
+							if (register == null) {
+								return ValueSet.dynamic();
+							}
+							Register resolvedRegister = register;
+							return inputs.computeIfAbsent(
+								new PcodeQuery(varnode, -1, byteOffset),
+								ignored -> resolveBefore(instruction, resolvedRegister, remaining, path));
+						}
+					}
+					return ValueSet.dynamic();
+				}
+				finally {
+					active.remove(query);
+				}
+			}
+
+			private Register byteRegister(Register container, int byteOffset) {
+				if (container.getMinimumByteSize() == 1) {
+					return byteOffset == 0 ? container : null;
+				}
+				int bitOffset = container.getLeastSignificantBitInBaseRegister() +
+					byteOffset * 8;
+				for (Register child : container.getChildRegisters()) {
+					if (child.getBitLength() == 8 &&
+						child.getLeastSignificantBitInBaseRegister() == bitOffset) {
+						return child;
+					}
+				}
+				return byteOffset == 0 ? container : null;
+			}
+
+			private ValueSet evaluateOp(PcodeOp op, int opIndex, int byteOffset) {
+				java.util.function.IntFunction<ValueSet> input = index ->
+					evaluate(op.getInput(index), opIndex, byteOffset);
+				return switch (op.getOpcode()) {
+				case PcodeOp.COPY -> input.apply(0);
+				case PcodeOp.INT_ZEXT -> byteOffset < op.getInput(0).getSize() ?
+					input.apply(0) : ValueSet.known(0);
+				case PcodeOp.INT_SEXT -> byteOffset < op.getInput(0).getSize() ?
+					input.apply(0) : ValueSet.dynamic();
+				case PcodeOp.LOAD -> byteOffset == 0 ? evaluateLoad(op, opIndex) :
+					ValueSet.dynamic();
+				case PcodeOp.INT_ADD -> byteOffset == 0 ?
+					input.apply(0).combine(input.apply(1), (a, b) -> a + b) : ValueSet.dynamic();
+				case PcodeOp.INT_SUB -> {
+					if (byteOffset != 0) {
+						yield ValueSet.dynamic();
+					}
+					ValueSet left = input.apply(0);
+					ValueSet right = input.apply(1);
+					yield op.getInput(0).equals(op.getInput(1)) || left == right ?
+						ValueSet.known(0) : left.combine(right, (a, b) -> a - b);
+				}
+				case PcodeOp.INT_MULT -> byteOffset == 0 ?
+					input.apply(0).combine(input.apply(1), (a, b) -> a * b) : ValueSet.dynamic();
+				case PcodeOp.INT_AND, PcodeOp.INT_OR -> {
+					ValueSet left = input.apply(0);
+					ValueSet right = input.apply(1);
+					yield op.getInput(0).equals(op.getInput(1)) || left == right ? left :
+						left.combine(right, op.getOpcode() == PcodeOp.INT_AND ?
+							(a, b) -> a & b : (a, b) -> a | b);
+				}
+				case PcodeOp.INT_XOR -> {
+					ValueSet left = input.apply(0);
+					ValueSet right = input.apply(1);
+					yield op.getInput(0).equals(op.getInput(1)) || left == right ?
+						ValueSet.known(0) : left.combine(right, (a, b) -> a ^ b);
+				}
+				case PcodeOp.INT_LEFT -> byteOffset == 0 ?
+					input.apply(0).combine(evaluate(op.getInput(1), opIndex),
+						(a, b) -> a << (b & 7)) : ValueSet.dynamic();
+				case PcodeOp.INT_RIGHT -> byteOffset == 0 ?
+					input.apply(0).combine(evaluate(op.getInput(1), opIndex),
+						(a, b) -> a >>> (b & 7)) : ValueSet.dynamic();
+				case PcodeOp.INT_SRIGHT -> byteOffset == 0 ?
+					input.apply(0).combine(evaluate(op.getInput(1), opIndex),
+						(a, b) -> (byte) a >> (b & 7)) : ValueSet.dynamic();
+				case PcodeOp.INT_NEGATE -> input.apply(0).map(value -> ~value);
+				case PcodeOp.INT_2COMP -> byteOffset == 0 ?
+					input.apply(0).map(value -> -value) : ValueSet.dynamic();
+				case PcodeOp.PIECE -> byteOffset < op.getInput(1).getSize() ?
+					evaluate(op.getInput(1), opIndex, byteOffset) :
+					evaluate(op.getInput(0), opIndex,
+						byteOffset - op.getInput(1).getSize());
+				case PcodeOp.SUBPIECE -> op.getInput(1).isConstant() ?
+					evaluate(op.getInput(0), opIndex,
+						byteOffset + (int) op.getInput(1).getOffset()) : ValueSet.dynamic();
+				default -> ValueSet.dynamic();
+				};
+			}
+
+			private ValueSet evaluateLoad(PcodeOp op, int opIndex) {
+				if (op.getNumInputs() != 2 || !op.getInput(0).isConstant()) {
+					return ValueSet.dynamic();
+				}
+				AddressSpace space = program.getAddressFactory()
+						.getAddressSpace((int) op.getInput(0).getOffset());
+				if (space != null && "io".equals(space.getName())) {
+					ValueSet ports = evaluate(op.getInput(1), opIndex);
+					return ValueSet.savedBanks(ports.referenceValues(),
+						ports.hasUnlistedPossibilities());
+				}
+				String source = describePcodeAddress(instruction, op.getInput(1), op);
+				return ValueSet.memorySource(source == null ? "runtime byte from p-code LOAD" :
+					"runtime byte (" + source + ")");
+			}
+		}
+
+		private String describePcodeAddress(Instruction instruction, Varnode address,
+				PcodeOp before) {
+			Map<Varnode, PcodeOp> definitions = new HashMap<>();
+			for (PcodeOp op : instruction.getPcode()) {
+				if (op.getSeqnum().equals(before.getSeqnum())) {
+					break;
+				}
+				if (op.getOutput() != null) {
+					definitions.put(op.getOutput(), op);
+				}
+			}
+			Set<Varnode> visited = new HashSet<>();
+			while (visited.add(address)) {
+				Register register = program.getRegister(address);
+				if (register != null) {
+					return register.getName();
+				}
+				PcodeOp definition = definitions.get(address);
+				if (definition == null || (definition.getOpcode() != PcodeOp.COPY &&
+					definition.getOpcode() != PcodeOp.INT_ZEXT &&
+					definition.getOpcode() != PcodeOp.INT_SEXT)) {
+					return null;
+				}
+				address = definition.getInput(0);
+			}
+			return null;
 		}
 
 		private static boolean writes(Instruction instruction, Register register) {
@@ -1264,6 +1400,7 @@ public class TiBankSwitchAnalyzer extends AbstractAnalyzer {
 	}
 
 	private record Query(Address address, Register register) {}
+	private record PcodeQuery(Varnode varnode, int beforeIndex, int byteOffset) {}
 	private record StackQuery(Address address, Register register, int stackDepth) {}
 	private record CallSummaryQuery(Address entry, Register register) {}
 	private enum RestoreKind { NONE, SAVED, ENTRY }
@@ -1302,11 +1439,6 @@ public class TiBankSwitchAnalyzer extends AbstractAnalyzer {
 		static ValueSet memorySource(String origin) {
 			return new ValueSet(Set.of(), 0, 0, true, Set.of(origin), Set.of(), false,
 				false);
-		}
-
-		static ValueSet savedBank(int port) {
-			return new ValueSet(Set.of(), 0, 0, true, Set.of(), Set.of(port & 0xff),
-				false, false);
 		}
 
 		static ValueSet savedBanks(Collection<Integer> ports, boolean unknown) {

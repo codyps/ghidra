@@ -234,6 +234,22 @@ public class TiBankSwitchAnalyzerTest extends AbstractGhidraHeadedIntegrationTes
 	}
 
 	@Test
+	public void extractsHighAndLowBytesFromPcodeRegisterPair() throws Exception {
+		AddressSpace space = program.getAddressFactory().getDefaultAddressSpace();
+		Address start = installCode(new byte[] { 0x01, 0x02, (byte) 0x88,
+			(byte) 0xed, 0x41 }, "TI-82");
+		var overlay = program.getMemory().createInitializedBlock("WIN2_RAM_01",
+			space.getAddress(0x8000), 0x4000, (byte) 0, TaskMonitor.DUMMY, true);
+		analyze(start, 5);
+
+		Instruction out = program.getListing().getInstructionAt(start.add(3));
+		assertTrue(java.util.Arrays.stream(out.getReferencesFrom())
+			.anyMatch(reference -> overlay.getStart().equals(reference.getToAddress())));
+		assertEquals("TI bank port 0x02 = 0x88 -> WIN2_RAM_01",
+			out.getComment(CommentType.EOL));
+	}
+
+	@Test
 	public void resolvesAccumulatorArithmetic() throws Exception {
 		AddressSpace space = program.getAddressFactory().getDefaultAddressSpace();
 		Address start = installCode(new byte[] { (byte) 0xaf, (byte) 0xd3, 0x06 }, "TI-86");
@@ -244,6 +260,21 @@ public class TiBankSwitchAnalyzerTest extends AbstractGhidraHeadedIntegrationTes
 		Instruction out = program.getListing().getInstructionAt(start.add(1));
 		assertEquals(overlay.getStart(), out.getReferencesFrom()[0].getToAddress());
 		assertEquals("TI bank port 0x06 = 0x00 -> WIN2_ROM_00",
+			out.getComment(CommentType.EOL));
+	}
+
+	@Test
+	public void resolvesAccumulatorRotationThroughPcode() throws Exception {
+		AddressSpace space = program.getAddressFactory().getDefaultAddressSpace();
+		Address start = installCode(new byte[] { 0x3e, (byte) 0x81, (byte) 0xcb, 0x07,
+			(byte) 0xd3, 0x05 }, "TI-86");
+		var overlay = program.getMemory().createInitializedBlock("WIN1_ROM_03",
+			space.getAddress(0x4000), 0x4000, (byte) 0, TaskMonitor.DUMMY, true);
+		analyze(start, 6);
+
+		Instruction out = program.getListing().getInstructionAt(start.add(4));
+		assertEquals(overlay.getStart(), out.getReferencesFrom()[0].getToAddress());
+		assertEquals("TI bank port 0x05 = 0x03 -> WIN1_ROM_03",
 			out.getComment(CommentType.EOL));
 	}
 

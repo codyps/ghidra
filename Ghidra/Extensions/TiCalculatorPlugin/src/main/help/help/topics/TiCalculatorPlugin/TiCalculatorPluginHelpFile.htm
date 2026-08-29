@@ -39,11 +39,13 @@
     interrupt-mode-2 destinations are determined from a runtime vector table,
     so those are not added as fixed entry points.</P>
 
-    <P>The <B>TI Calculator Bank Switches</B> analyzer follows bounded backward
-    control flow to resolve immediate-port and register-port <TT>OUT</TT>
-    instructions, common register and ALU value construction, branch joins,
-    bounded return-value summaries for small helpers, and Z80 block-output
-    instructions. Runtime bytes loaded from memory retain their source, and
+    <P>The <B>TI Calculator Bank Switches</B> analyzer identifies mapper writes
+    from stores to the Z80 p-code <TT>io</TT> address space and abstractly
+    executes p-code backward through bounded control flow to resolve their port
+    and byte values. This covers immediate-port and register-port <TT>OUT</TT>
+    instructions, register and ALU value construction, branch joins, bounded
+    return-value summaries for small helpers, and Z80 block-output instructions.
+    Runtime bytes loaded from memory retain their source, and
     masks or other transformations retain known bits and candidate values.
     Mapper values saved by <TT>IN</TT> and restored through registers or
     balanced stack operations are recognized, including the TI-83's split

@@ -17,10 +17,11 @@ and the current selections in the switchable windows are preserved. NMI `0066`
 is not marked because these calculators do not expose an NMI source; IM2 targets
 are runtime table lookups rather than fixed entry points.
 
-The enabled-by-default `TI Calculator Bank Switches` analyzer follows bounded
-backward control flow to resolve values written to mapper ports. It handles
-immediate-port and register-port `OUT` instructions, common register loads and
-ALU transformations, branch joins, bounded return-value summaries for small
+The enabled-by-default `TI Calculator Bank Switches` analyzer identifies mapper
+writes from the Z80 p-code `io` address space and abstractly executes p-code
+backward through bounded control flow to resolve their port and byte values.
+This covers immediate-port and register-port `OUT` instructions, register and
+ALU value construction, branch joins, bounded return-value summaries for small
 helpers, and the Z80 block-output instructions. Unknown bytes loaded from RAM
 or through register-indirect operands retain their provenance, while masks and
 other transformations retain any statically known bits and candidate values.
