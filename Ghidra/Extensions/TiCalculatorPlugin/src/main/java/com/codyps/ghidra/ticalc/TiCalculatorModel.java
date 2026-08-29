@@ -1,0 +1,303 @@
+/* ###
+ * IP: GHIDRA
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *      http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+package com.codyps.ghidra.ticalc;
+
+import java.io.IOException;
+import java.nio.charset.StandardCharsets;
+import java.util.*;
+
+import ghidra.app.util.bin.ByteProvider;
+
+/** Hardware properties needed to lay out Z80 TI calculator ROM and flash images. */
+enum TiCalculatorModel {
+	TI81("TI-81", 0x08000, 1, new int[0], new Page[] {
+		rom(0), rom(1), rom(0), ram(0)
+	}),
+	TI82("TI-82", 0x20000, 2, new int[] { 1, 2, 3 }, new Page[] {
+		rom(0), rom(0), ram(1), ram(0)
+	}),
+	TI83("TI-83", 0x40000, 2, new int[] { 1, 2, 3 }, new Page[] {
+		rom(0), rom(0), ram(1), ram(0)
+	}),
+	TI85("TI-85", 0x20000, 2, new int[] { 1, 2 }, new Page[] {
+		rom(0), rom(0), ram(0), ram(0)
+	}),
+	TI86("TI-86", 0x40000, 8, new int[] { 1, 2 }, new Page[] {
+		rom(0), rom(0), rom(0), ram(0)
+	}),
+	TI83P("TI-83 Plus", 0x80000, 2, new int[] { 1, 2, 3 }, new Page[] {
+		rom(0), rom(0x1e), rom(0x1f), rom(0x1f)
+	}),
+	TI84P("TI-84 Plus", 0x100000, 8, new int[] { 1, 2, 3 }, new Page[] {
+		rom(0), rom(0x3e), rom(0x3f), rom(0x3f)
+	}),
+	TI83PSE("TI-83 Plus Silver Edition", 0x200000, 8, new int[] { 1, 2, 3 }, new Page[] {
+		rom(0), rom(0x7e), rom(0x7f), rom(0x7f)
+	}),
+	TI84PSE("TI-84 Plus Silver Edition", 0x200000, 8, new int[] { 1, 2, 3 }, new Page[] {
+		rom(0), rom(0x7e), rom(0x7f), rom(0x7f)
+	});
+
+	static final int PAGE_SIZE = 0x4000;
+
+	private final String displayName;
+	private final int romSize;
+	private final int ramPages;
+	private final int[] switchableWindows;
+	private final Page[] resetMap;
+
+	TiCalculatorModel(String displayName, int romSize, int ramPages, int[] switchableWindows,
+			Page[] resetMap) {
+		this.displayName = displayName;
+		this.romSize = romSize;
+		this.ramPages = ramPages;
+		this.switchableWindows = switchableWindows;
+		this.resetMap = resetMap;
+	}
+
+	String displayName() {
+		return displayName;
+	}
+
+	int romSize() {
+		return romSize;
+	}
+
+	int romPages() {
+		return romSize / PAGE_SIZE;
+	}
+
+	int ramPages() {
+		return ramPages;
+	}
+
+	int[] switchableWindows() {
+		return switchableWindows.clone();
+	}
+
+	Page resetPage(int window) {
+		return resetMap[window];
+	}
+
+	int resetProgramCounter() {
+		return switch (this) {
+			case TI83P, TI84P, TI83PSE, TI84PSE -> 0x8000;
+			default -> 0;
+		};
+	}
+
+	List<BankSelection> decodeBankWrite(int port, int value) {
+		port = normalizeBankPort(port);
+		value &= 0xff;
+		return switch (this) {
+			case TI81 -> List.of();
+			case TI82 -> port == 2 ? decodeTi82(value) : List.of();
+			case TI83 -> port == 2 ? decodeTi83(value) : List.of();
+			case TI85 -> decodeSinglePortBank(port, value, 0x07, 0x01);
+			case TI86 -> decodeSinglePortBank(port, value, 0x0f, 0x07);
+			case TI83P -> decodeFlashBankWrite(port, value, 0x1f, 0x40, false);
+			case TI84P -> decodeFlashBankWrite(port, value, 0x3f, 0x80, true);
+			case TI83PSE, TI84PSE -> decodeFlashBankWrite(port, value, 0x7f, 0x80, true);
+		};
+	}
+
+	boolean isBankControlPort(int port) {
+		port = normalizeBankPort(port);
+		return switch (this) {
+			case TI81 -> false;
+			case TI82 -> port == 2 || port == 4;
+			case TI83 -> port == 0 || port == 2 || port == 4;
+			case TI85, TI86 -> port == 5 || port == 6;
+			case TI83P -> port == 4 || port == 6 || port == 7;
+			case TI84P, TI83PSE, TI84PSE ->
+				port == 4 || port == 5 || port == 6 || port == 7 || port == 0x0e ||
+					port == 0x0f;
+		};
+	}
+
+	boolean sameBankControlPort(int first, int second) {
+		return normalizeBankPort(first) == normalizeBankPort(second);
+	}
+
+	private int normalizeBankPort(int port) {
+		port &= 0xff;
+		if (this == TI82 || this == TI83) {
+			return port & 0x1f;
+		}
+		// Only the original TI-83 Plus aliases 0Ch-0Fh to 04h-07h.  On the
+		// later ASICs 0Eh/0Fh are distinct high-page latches (and 0Ch/0Dh
+		// belong to link assist), so folding those ports creates false banks.
+		if (this == TI83P && port >= 0x0c && port <= 0x0f) {
+			return port - 8;
+		}
+		return port;
+	}
+
+	private List<BankSelection> decodeSinglePortBank(int port, int value, int romMask,
+			int ramMask) {
+		int window = port == 5 ? 1 : port == 6 ? 2 : -1;
+		if (window < 0) {
+			return List.of();
+		}
+		boolean ram = (value & 0x40) != 0;
+		return List.of(new BankSelection(window,
+			new Page(ram, value & (ram ? ramMask : romMask))));
+	}
+
+	private static List<BankSelection> decodeTi82(int value) {
+		Page pageA = (value & 0x40) != 0 ? ram(value & 1) : rom(value & 7);
+		Page pageB = (value & 0x80) != 0 ? ram((value >> 3) & 1) : rom((value >> 3) & 7);
+		return modeDependentSelections(pageA, pageB);
+	}
+
+	private static List<BankSelection> decodeTi83(int value) {
+		Page pageA = (value & 0x40) != 0 ? ram(value & 1) : rom(value & 7);
+		Page pageB = (value & 0x80) != 0 ? ram((value >> 3) & 1) : rom((value >> 3) & 7);
+		List<BankSelection> selections = modeDependentSelections(pageA, pageB);
+		if (!pageA.ram() || !pageB.ram()) {
+			selections.addAll(modeDependentSelections(
+				pageA.ram() ? pageA : rom(pageA.number() | 8),
+				pageB.ram() ? pageB : rom(pageB.number() | 8)));
+		}
+		return selections.stream().distinct().toList();
+	}
+
+	private static List<BankSelection> modeDependentSelections(Page pageA, Page pageB) {
+		List<BankSelection> result = new ArrayList<>(5);
+		// Normal mode: A and B occupy windows 1 and 2; RAM page zero is fixed in window 3.
+		result.add(new BankSelection(1, pageA));
+		result.add(new BankSelection(2, pageB));
+		// Mode 1: an even/odd pair derived from A occupies windows 1 and 2, B occupies window 3.
+		result.add(new BankSelection(1, new Page(pageA.ram(), pageA.number() & ~1)));
+		result.add(new BankSelection(2, new Page(pageA.ram(), pageA.number() | 1)));
+		result.add(new BankSelection(3, pageB));
+		return result;
+	}
+
+	private static List<BankSelection> decodeFlashBankWrite(int port, int value, int romMask,
+			int ramFlag, boolean oddPair) {
+		if (port == 5 && ramFlag == 0x80) {
+			return List.of(new BankSelection(3, ram(value & 7)));
+		}
+		if (port != 6 && port != 7) {
+			return List.of();
+		}
+		Page page = (value & ramFlag) != 0 ? ram(value & (ramFlag == 0x40 ? 1 : 7))
+				: rom(value & romMask);
+		if (port == 7) {
+			return List.of(new BankSelection(2, page), new BankSelection(3, page));
+		}
+		List<BankSelection> result = new ArrayList<>(3);
+		result.add(new BankSelection(1, page));
+		result.add(new BankSelection(1, new Page(page.ram(), page.number() & ~1)));
+		result.add(new BankSelection(2,
+			new Page(page.ram(), oddPair ? page.number() | 1 : page.number())));
+		return result.stream().distinct().toList();
+	}
+
+	boolean acceptsLength(long length) {
+		return length >= romSize && length < romSize + 0xc000;
+	}
+
+	static TiCalculatorModel parse(String text) {
+		for (TiCalculatorModel model : values()) {
+			if (model.name().equalsIgnoreCase(text) || model.displayName.equalsIgnoreCase(text)) {
+				return model;
+			}
+		}
+		throw new IllegalArgumentException("Unsupported TI calculator model: " + text);
+	}
+
+	/**
+	 * Uses the same size and identifying-string rules as TilEm. Ambiguous images remain
+	 * user-selectable through the loader's Model option.
+	 */
+	static TiCalculatorModel detect(ByteProvider provider) throws IOException {
+		long length = provider.length();
+		if (length >= 0x8000 && length < 0x9000) {
+			return TI81;
+		}
+		if (length >= 0x20000 && length < 0x2c000) {
+			return contains(provider, "CATALOG", 0, 0x20000) ? TI85 : TI82;
+		}
+		if (length >= 0x40000 && length < 0x4c000) {
+			return contains(provider, "TI82", 0, 0x40000) ? TI83 : TI86;
+		}
+		if (length >= 0x80000 && length < 0x8c000) {
+			return contains(provider, "TI-83 Plus", 0, 8 * PAGE_SIZE) ? TI83P : null;
+		}
+		if (length >= 0x100000 && length < 0x124000) {
+			return TI84P;
+		}
+		if (length >= 0x200000 && length < 0x224000) {
+			if (contains(provider, new byte[] { (byte) 0xed, (byte) 0xef }, 0x1fc000,
+				PAGE_SIZE)) {
+				return null;
+			}
+			return contains(provider, "Operating", 0x1fc000, PAGE_SIZE) ? TI84PSE : TI83PSE;
+		}
+		return null;
+	}
+
+	static boolean isSupportedLength(long length) {
+		return (length >= 0x8000 && length < 0x9000) ||
+			(length >= 0x20000 && length < 0x2c000) ||
+			(length >= 0x40000 && length < 0x4c000) ||
+			(length >= 0x80000 && length < 0x8c000) ||
+			(length >= 0x100000 && length < 0x124000) ||
+			(length >= 0x200000 && length < 0x224000);
+	}
+
+	private static boolean contains(ByteProvider provider, String needle, long start, int length)
+			throws IOException {
+		return contains(provider, needle.getBytes(StandardCharsets.US_ASCII), start, length);
+	}
+
+	private static boolean contains(ByteProvider provider, byte[] pattern, long start, int length)
+			throws IOException {
+		long available = Math.min(length, provider.length() - start);
+		if (available < pattern.length) {
+			return false;
+		}
+		byte[] bytes = provider.readBytes(start, available);
+		outer: for (int i = 0; i <= bytes.length - pattern.length; i++) {
+			for (int j = 0; j < pattern.length; j++) {
+				if (bytes[i + j] != pattern[j]) {
+					continue outer;
+				}
+			}
+			return true;
+		}
+		return false;
+	}
+
+	static Page rom(int number) {
+		return new Page(false, number);
+	}
+
+	static Page ram(int number) {
+		return new Page(true, number);
+	}
+
+	record Page(boolean ram, int number) {
+		String typeName() {
+			return ram ? "RAM" : "ROM";
+		}
+	}
+
+	record BankSelection(int window, Page page) {
+	}
+}

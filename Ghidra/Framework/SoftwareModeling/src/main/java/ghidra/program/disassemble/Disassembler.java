@@ -1267,7 +1267,14 @@ public class Disassembler implements DisassemblerConflictHandler {
 		if (!inst.hasFallthrough()) {
 			return null;
 		}
-		return block.getMaxAddress().next();
+		Address blockEnd = block.getMaxAddress();
+		if (blockEnd.equals(blockEnd.getAddressSpace().getMaxAddress())) {
+			// The instruction itself is valid, but its architectural fallthrough cannot be
+			// represented in this address space. End the block without reporting a bogus
+			// "instruction does not fit" error for the instruction at the final address.
+			return null;
+		}
+		return blockEnd.next();
 	}
 
 	private void processInstructionFlows(PseudoInstruction inst, InstructionBlock block) {

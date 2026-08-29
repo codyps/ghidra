@@ -205,9 +205,21 @@ public class ParserWalker {
 	}
 
 	public Address getNaddr() {
-		if (cross_context != null)
-			return cross_context.getNaddr();
-		return context.getNaddr();
+		SleighParserContext activeContext = cross_context != null ? cross_context : context;
+		Address next = activeContext.getNaddr();
+		if (next != null) {
+			return next;
+		}
+		SleighInstructionPrototype prototype = activeContext.getPrototype();
+		Address start = activeContext.getAddr();
+		if (prototype != null && start != null) {
+			// Parser contexts intentionally use null when the linear next address is beyond
+			// the address-space boundary. SLEIGH's inst_next is also an architectural value,
+			// however, and fixed-width program counters wrap at that boundary. Preserve the
+			// null context signal while providing the wrapped value to semantic templates.
+			return start.addWrapSpace(prototype.getLength());
+		}
+		return null;
 	}
 
 	public Address getN2addr() {
