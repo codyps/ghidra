@@ -93,6 +93,7 @@ public class TiCalculatorFullRomAnalysisTest extends AbstractGhidraHeadedIntegra
 		long resolvedIndirectAccesses = 0;
 		long crossBoundaryAccesses = 0;
 		boolean expectsBanking = false;
+		BankUncertaintyStats bankUncertainty = new BankUncertaintyStats();
 		List<String> dynamicExamples = new ArrayList<>();
 		List<String> unknownAddressExamples = new ArrayList<>();
 		List<String> errorExamples = new ArrayList<>();
@@ -114,7 +115,10 @@ public class TiCalculatorFullRomAnalysisTest extends AbstractGhidraHeadedIntegra
 				try {
 					String modelName = program.getOptions(Program.PROGRAM_INFO)
 							.getString(TiCalculatorLoader.MODEL_PROPERTY, "");
-					expectsBanking |= TiCalculatorModel.parse(modelName).switchableWindows().length > 0;
+					TiCalculatorModel calculatorModel = TiCalculatorModel.parse(modelName);
+					expectsBanking |= calculatorModel.switchableWindows().length > 0;
+					Set<Integer> switchableWindows = Arrays.stream(calculatorModel.switchableWindows())
+						.boxed().collect(java.util.stream.Collectors.toSet());
 					int transaction = program.startTransaction("full TI ROM analysis");
 					try {
 						AutoAnalysisManager manager = AutoAnalysisManager.getAnalysisManager(program);
@@ -177,6 +181,9 @@ public class TiCalculatorFullRomAnalysisTest extends AbstractGhidraHeadedIntegra
 							structuredAccessInstructions++;
 							for (TiBankedMemoryAccessInfo.Access access :
 									accessInfo.orElseThrow().accesses()) {
+								bankUncertainty.record(rom.getFileName() + ":" +
+									instruction.getMinAddress(), modelName, switchableWindows,
+									accessInfo.orElseThrow().mapperState(), access);
 								structuredAccesses++;
 								assertTrue("invalid access size at " + instruction.getMinAddress(),
 									access.size() > 0);
@@ -292,6 +299,7 @@ public class TiCalculatorFullRomAnalysisTest extends AbstractGhidraHeadedIntegra
 		System.out.println("TI unresolved reasons: " + unresolvedReasons);
 		System.out.println("TI unresolved by model: " + unresolvedByModel);
 		System.out.println("TI unresolved by role: " + unresolvedByRole);
+		bankUncertainty.print();
 		for (String example : errorExamples) {
 			System.out.println("TI analysis error: " + example);
 		}
@@ -317,5 +325,112 @@ public class TiCalculatorFullRomAnalysisTest extends AbstractGhidraHeadedIntegra
 			}
 		}
 		return "OTHER";
+	}
+
+	private static final class BankUncertaintyStats {
+		private long uncertainAccesses;
+		private long uncertainInstructions;
+		private long symbolicAccesses;
+		private long symbolFreeMultiAccesses;
+		private long hiddenByAccessReason;
+		private final Set<String> instructions = new HashSet<>();
+		private final Map<String, Long> classes = new TreeMap<>();
+		private final Map<String, Long> models = new TreeMap<>();
+		private final Map<String, Long> windows = new TreeMap<>();
+		private final Map<String, Long> provenances = new TreeMap<>();
+		private final Map<String, Long> signatures = new TreeMap<>();
+
+		void record(String instructionKey, String model, Set<Integer> switchable,
+				Map<Integer, Set<String>> mapperState, TiBankedMemoryAccessInfo.Access access) {
+			Set<Integer> touched = new TreeSet<>();
+			for (int start : access.logicalAddresses()) {
+				for (int offset = 0; offset < access.size(); offset++) {
+					int window = ((start + offset) & 0xffff) / TiCalculatorModel.PAGE_SIZE;
+					if (switchable.contains(window)) {
+						touched.add(window);
+					}
+				}
+			}
+			if (touched.isEmpty()) {
+				return;
+			}
+			Set<String> accessClasses = new TreeSet<>();
+			List<String> stateParts = new ArrayList<>();
+			boolean hasSymbol = false;
+			boolean hasMultiConcrete = false;
+			for (int window : touched) {
+				Set<String> values = new TreeSet<>(mapperState.getOrDefault(window, Set.of()));
+				List<String> symbols = values.stream().filter(value -> value.startsWith("$"))
+					.toList();
+				long concrete = values.stream().filter(value -> !value.startsWith("$")).count();
+				for (String symbol : symbols) {
+					hasSymbol = true;
+					String classification = symbol.startsWith("$dynamic{") ? "$dynamic" : symbol;
+					accessClasses.add(classification);
+					merge(windows, "win" + window + " " + classification);
+					if (symbol.startsWith("$dynamic{")) {
+						merge(provenances, symbol);
+					}
+				}
+				if (concrete > 1) {
+					hasMultiConcrete = true;
+					accessClasses.add("$multi-concrete");
+					merge(windows, "win" + window + " $multi-concrete");
+				}
+				if (!symbols.isEmpty() && concrete > 0) {
+					accessClasses.add("$mixed-symbol-concrete");
+					merge(windows, "win" + window + " $mixed-symbol-concrete");
+				}
+				stateParts.add("w" + window + "=" + values);
+			}
+			if (accessClasses.isEmpty()) {
+				return;
+			}
+			uncertainAccesses++;
+			if (instructions.add(instructionKey)) {
+				uncertainInstructions++;
+			}
+			if (hasSymbol) {
+				symbolicAccesses++;
+			}
+			else if (hasMultiConcrete) {
+				symbolFreeMultiAccesses++;
+			}
+			if (access.reason() != TiBankedMemoryAccessInfo.Reason.SYMBOLIC_MAPPER &&
+				access.reason() != TiBankedMemoryAccessInfo.Reason.MULTIPLE_MAPPINGS) {
+				hiddenByAccessReason++;
+			}
+			for (String classification : accessClasses) {
+				merge(classes, classification);
+				merge(models, model + " " + classification);
+			}
+			merge(signatures, String.join(";", stateParts));
+		}
+
+		void print() {
+			System.out.printf(Locale.ROOT,
+				"TI bank uncertainty: accesses=%d instructions=%d symbolic=%d " +
+					"symbolFreeMulti=%d hiddenByAccessReason=%d%n",
+				uncertainAccesses, uncertainInstructions, symbolicAccesses,
+				symbolFreeMultiAccesses, hiddenByAccessReason);
+			printMap("classes", classes);
+			printMap("models", models);
+			printMap("windows", windows);
+			printMap("provenances", provenances);
+			printMap("signatures", signatures);
+		}
+
+		private static void merge(Map<String, Long> values, String key) {
+			values.merge(key, 1L, Long::sum);
+		}
+
+		private static void printMap(String name, Map<String, Long> values) {
+			String text = values.entrySet().stream()
+				.sorted(Map.Entry.<String, Long>comparingByValue().reversed()
+					.thenComparing(Map.Entry.comparingByKey()))
+				.map(entry -> entry.getKey() + "=" + entry.getValue())
+				.collect(java.util.stream.Collectors.joining(", ", "{", "}"));
+			System.out.println("TI bank uncertainty " + name + ": " + text);
+		}
 	}
 }

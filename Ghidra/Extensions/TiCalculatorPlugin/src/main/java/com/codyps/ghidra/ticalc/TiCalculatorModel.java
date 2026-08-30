@@ -155,6 +155,60 @@ enum TiCalculatorModel {
 		};
 	}
 
+	boolean hasLegacyMapperLatches() {
+		return this == TI82 || this == TI83;
+	}
+
+	boolean hasRetainedMapperState() {
+		return hasFlashMapperLatches() || hasLegacyMapperLatches();
+	}
+
+	int[] retainedMapperPorts() {
+		if (this == TI82) {
+			return new int[] { 2, 4 };
+		}
+		if (this == TI83) {
+			return new int[] { 0, 2, 4 };
+		}
+		return hasFlashMapperLatches() ? new int[] { 4, 5, 6, 7 } : new int[0];
+	}
+
+	Integer resetMapperRegister(int port) {
+		port = normalizeBankPort(port);
+		if (hasLegacyMapperLatches()) {
+			return switch (port) {
+				case 0 -> this == TI83 ? 0 : null;
+				case 2 -> 0xf8;
+				default -> null;
+			};
+		}
+		return null;
+	}
+
+	Page legacyMappedPage(int window, int port2, int mode, int romHigh) {
+		if (!hasLegacyMapperLatches() || window < 1 || window > 3) {
+			return null;
+		}
+		Page pageA = (port2 & 0x40) != 0 ? ram(port2 & 1) :
+			rom((port2 & 7) | (this == TI83 ? romHigh : 0));
+		Page pageB = (port2 & 0x80) != 0 ? ram((port2 >> 3) & 1) :
+			rom(((port2 >> 3) & 7) | (this == TI83 ? romHigh : 0));
+		if ((mode & 1) == 0) {
+			return switch (window) {
+				case 1 -> pageA;
+				case 2 -> pageB;
+				case 3 -> ram(0);
+				default -> null;
+			};
+		}
+		return switch (window) {
+			case 1 -> new Page(pageA.ram(), pageA.number() & ~1);
+			case 2 -> new Page(pageA.ram(), pageA.number() | 1);
+			case 3 -> pageB;
+			default -> null;
+		};
+	}
+
 	int normalizedBankPort(int port) {
 		return normalizeBankPort(port);
 	}

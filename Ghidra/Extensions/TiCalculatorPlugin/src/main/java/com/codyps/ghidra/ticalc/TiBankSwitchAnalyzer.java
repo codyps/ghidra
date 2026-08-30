@@ -161,7 +161,7 @@ public class TiBankSwitchAnalyzer extends AbstractAnalyzer {
 			boolean completeValues = decodedValues.size() == values.possibleValues().size();
 			bankWriteEffects.put(instruction.getMinAddress(),
 				new BankWriteEffect(bankPorts, decodedValues, completeValues, selections,
-					restoreKind));
+					restoreKind, bankWriteProvenance(bankPorts, values.origins())));
 			markupSelections(program, instruction, bankPorts,
 				ports.hasUnlistedPossibilities(), values,
 				selections, restoreKind);
@@ -525,22 +525,75 @@ public class TiBankSwitchAnalyzer extends AbstractAnalyzer {
 
 	private record BankWriteEffect(List<Integer> ports, Set<Integer> values,
 			boolean completeValues,
-			Set<TiCalculatorModel.BankSelection> selections, RestoreKind restoreKind) {
+			Set<TiCalculatorModel.BankSelection> selections, RestoreKind restoreKind,
+			String provenance) {
 		BankWriteEffect {
 			ports = List.copyOf(ports);
 			values = Set.copyOf(values);
 			selections = Set.copyOf(selections);
 		}
+
+		SymbolicMapping dynamicMapping() {
+			return SymbolicMapping.dynamic(provenance);
+		}
 	}
 
-	private enum SymbolicMapping { ENTRY, SAVED, DYNAMIC }
+	private enum SymbolicMappingKind { ENTRY, SAVED, DYNAMIC }
+
+	private record SymbolicMapping(SymbolicMappingKind kind, String provenance) {
+		private static final SymbolicMapping ENTRY =
+			new SymbolicMapping(SymbolicMappingKind.ENTRY, "");
+		private static final SymbolicMapping SAVED =
+			new SymbolicMapping(SymbolicMappingKind.SAVED, "");
+		private static final SymbolicMapping DYNAMIC =
+			new SymbolicMapping(SymbolicMappingKind.DYNAMIC, "");
+
+		SymbolicMapping {
+			provenance = provenance == null ? "" : provenance;
+		}
+
+		static SymbolicMapping dynamic(String provenance) {
+			return provenance == null || provenance.isBlank() ? DYNAMIC :
+				new SymbolicMapping(SymbolicMappingKind.DYNAMIC, provenance);
+		}
+
+		String relationKey() {
+			return provenance.isEmpty() ? kind.name().toLowerCase(Locale.ROOT) :
+				kind.name().toLowerCase(Locale.ROOT) + ":" + provenance;
+		}
+	}
 
 	private static String symbolicMappingName(SymbolicMapping mapping) {
-		return switch (mapping) {
+		return switch (mapping.kind()) {
 			case ENTRY -> "$entry";
 			case SAVED -> "$saved";
-			case DYNAMIC -> "$dynamic";
+			case DYNAMIC -> mapping.provenance().isEmpty() ? "$dynamic" :
+				"$dynamic{" + mapping.provenance() + "}";
 		};
+	}
+
+	private static String bankWriteProvenance(Collection<Integer> ports,
+			Collection<String> origins) {
+		String portText = ports.stream().map(port -> "p%02X".formatted(port & 0xff))
+			.sorted().collect(java.util.stream.Collectors.joining("+"));
+		List<String> sources = origins.stream().map(TiBankSwitchAnalyzer::compactBankOrigin)
+			.filter(value -> !value.isBlank()).distinct().sorted().toList();
+		return sources.isEmpty() ? portText : portText + ":" + String.join("|", sources);
+	}
+
+	private static String compactBankOrigin(String origin) {
+		String result = origin == null ? "" : origin.trim();
+		if (result.startsWith("runtime byte (") && result.endsWith(")")) {
+			result = result.substring("runtime byte (".length(), result.length() - 1);
+			if (result.startsWith("0x")) {
+				result = "mem@" + result;
+			}
+		}
+		else if (result.startsWith("runtime byte ")) {
+			result = result.substring("runtime byte ".length());
+		}
+		result = result.replace("abstract memory/stack value", "memory-stack");
+		return result.replaceAll("[^A-Za-z0-9_.@+-]+", "_");
 	}
 
 	private record MapperValue(Set<TiCalculatorModel.Page> pages,
@@ -571,16 +624,27 @@ public class TiBankSwitchAnalyzer extends AbstractAnalyzer {
 	}
 
 	private record MapperState(Map<Integer, MapperValue> mappings,
-			Map<Integer, MapperValue> entryMappings, Map<Integer, MapperValue> flashLatches,
-			Set<Integer> flashModes, Map<Integer, MapperValue> entryFlashLatches,
-			Set<Integer> entryFlashModes) {
+			Map<Integer, MapperValue> entryMappings,
+			Map<Integer, Set<Integer>> mapperRegisters,
+			Map<Integer, MapperValue> flashLatches, Set<Integer> flashModes,
+			Map<Integer, Set<Integer>> entryMapperRegisters,
+			Map<Integer, MapperValue> entryFlashLatches, Set<Integer> entryFlashModes) {
 		MapperState {
 			mappings = Map.copyOf(mappings);
 			entryMappings = Map.copyOf(entryMappings);
+			mapperRegisters = copyRegisterMap(mapperRegisters);
 			flashLatches = Map.copyOf(flashLatches);
 			flashModes = Set.copyOf(flashModes);
+			entryMapperRegisters = copyRegisterMap(entryMapperRegisters);
 			entryFlashLatches = Map.copyOf(entryFlashLatches);
 			entryFlashModes = Set.copyOf(entryFlashModes);
+		}
+
+		private static Map<Integer, Set<Integer>> copyRegisterMap(
+				Map<Integer, Set<Integer>> registers) {
+			Map<Integer, Set<Integer>> result = new HashMap<>();
+			registers.forEach((port, values) -> result.put(port, Set.copyOf(values)));
+			return Map.copyOf(result);
 		}
 
 		static MapperState reset(TiCalculatorModel model) {
@@ -589,6 +653,15 @@ public class TiBankSwitchAnalyzer extends AbstractAnalyzer {
 				mappings.put(window, MapperValue.concrete(model.resetPage(window)));
 			}
 			Map<Integer, MapperValue> latches = new HashMap<>();
+			Map<Integer, Set<Integer>> registers = new HashMap<>();
+			if (model.hasLegacyMapperLatches()) {
+				for (int port : model.retainedMapperPorts()) {
+					Integer value = model.resetMapperRegister(port);
+					if (value != null) {
+						registers.put(port, Set.of(value));
+					}
+				}
+			}
 			if (model.hasFlashMapperLatches()) {
 				for (int port : List.of(5, 6, 7)) {
 					TiCalculatorModel.Page page = model.resetFlashLatch(port);
@@ -597,8 +670,10 @@ public class TiBankSwitchAnalyzer extends AbstractAnalyzer {
 					}
 				}
 			}
-			Set<Integer> modes = model.hasFlashMapperLatches() ? Set.of(1) : Set.of();
-			return new MapperState(mappings, mappings, latches, modes, latches, modes);
+			Set<Integer> modes = model.hasFlashMapperLatches() ? Set.of(1) :
+				model.hasLegacyMapperLatches() ? Set.of(0) : Set.of();
+			return new MapperState(mappings, mappings, registers, latches, modes,
+				registers, latches, modes);
 		}
 
 		static MapperState entry(TiCalculatorModel model) {
@@ -606,9 +681,9 @@ public class TiBankSwitchAnalyzer extends AbstractAnalyzer {
 			for (int window : model.switchableWindows()) {
 				mappings.put(window, MapperValue.symbolic(SymbolicMapping.ENTRY));
 			}
-			return new MapperState(mappings, mappings, Map.of(),
-				model.hasFlashMapperLatches() ? Set.of(0, 1) : Set.of(), Map.of(),
-				model.hasFlashMapperLatches() ? Set.of(0, 1) : Set.of());
+			Set<Integer> modes = model.hasRetainedMapperState() ? Set.of(0, 1) : Set.of();
+			return new MapperState(mappings, mappings, Map.of(), Map.of(), modes,
+				Map.of(), Map.of(), modes);
 		}
 
 		Set<TiCalculatorModel.Page> pages(int window) {
@@ -621,25 +696,23 @@ public class TiBankSwitchAnalyzer extends AbstractAnalyzer {
 			return mapping == null ? Set.of() : mapping.symbolic();
 		}
 
+		MapperState withEntrySnapshot() {
+			return new MapperState(mappings, mappings, mapperRegisters, flashLatches, flashModes,
+				mapperRegisters, flashLatches, flashModes);
+		}
+
 		MapperState apply(BankWriteEffect effect, TiCalculatorModel model) {
 			if (effect.restoreKind() != RestoreKind.NONE) {
-				if (effect.restoreKind() == RestoreKind.ENTRY) {
-					return new MapperState(entryMappings, entryMappings, entryFlashLatches,
-						entryFlashModes, entryFlashLatches, entryFlashModes);
-				}
-				Map<Integer, MapperValue> result = new HashMap<>(mappings);
-				for (int window : model.switchableWindows()) {
-					result.put(window, MapperValue.symbolic(SymbolicMapping.SAVED));
-				}
-				return new MapperState(result, entryMappings, Map.of(),
-					model.hasFlashMapperLatches() ? Set.of(0, 1) : Set.of(),
-					entryFlashLatches, entryFlashModes);
+				return applyRestore(effect, model);
 			}
 			if (model.hasFlashMapperLatches()) {
 				return applyFlash(effect, model);
 			}
+			if (model.hasLegacyMapperLatches()) {
+				return applyLegacy(effect, model);
+			}
 			if (effect.selections().isEmpty()) {
-				return invalidatePorts(effect.ports(), model);
+				return invalidatePorts(effect.ports(), model, effect.dynamicMapping());
 			}
 			Map<Integer, MapperValue> result = new HashMap<>(mappings);
 			Map<Integer, LinkedHashSet<TiCalculatorModel.Page>> selected = new HashMap<>();
@@ -652,11 +725,139 @@ public class TiBankSwitchAnalyzer extends AbstractAnalyzer {
 					result.put(window, new MapperValue(values, Set.of()));
 				}
 				else {
-					result.put(window, MapperValue.symbolic(SymbolicMapping.DYNAMIC));
+					result.put(window, MapperValue.symbolic(effect.dynamicMapping()));
 				}
 			});
-			return new MapperState(result, entryMappings, flashLatches, flashModes,
-				entryFlashLatches, entryFlashModes);
+			return new MapperState(result, entryMappings, mapperRegisters, flashLatches,
+				flashModes, entryMapperRegisters, entryFlashLatches, entryFlashModes);
+		}
+
+		private MapperState applyRestore(BankWriteEffect effect, TiCalculatorModel model) {
+			Map<Integer, MapperValue> result = new HashMap<>(mappings);
+			Map<Integer, Set<Integer>> registers = new HashMap<>(mapperRegisters);
+			Map<Integer, MapperValue> latches = new HashMap<>(flashLatches);
+			Set<Integer> modes = new LinkedHashSet<>(flashModes);
+			LinkedHashSet<Integer> affected = new LinkedHashSet<>();
+			for (int rawPort : effect.ports()) {
+				int port = model.normalizedBankPort(rawPort);
+				Arrays.stream(model.affectedWindows(port)).forEach(affected::add);
+				if (model.hasLegacyMapperLatches()) {
+					if (port == 4) {
+						modes = effect.restoreKind() == RestoreKind.ENTRY ?
+							new LinkedHashSet<>(entryFlashModes) :
+							new LinkedHashSet<>(Set.of(0, 1));
+					}
+					else if (port == 0 || port == 2) {
+						Set<Integer> entryValues = entryMapperRegisters.get(port);
+						if (effect.restoreKind() == RestoreKind.ENTRY && entryValues != null) {
+							registers.put(port, entryValues);
+						}
+						else {
+							registers.remove(port);
+						}
+					}
+				}
+				else if (model.hasFlashMapperLatches()) {
+					if (port == 4) {
+						modes = effect.restoreKind() == RestoreKind.ENTRY ?
+							new LinkedHashSet<>(entryFlashModes) :
+							new LinkedHashSet<>(Set.of(0, 1));
+					}
+					else if (port >= 5 && port <= 7) {
+						MapperValue entryValue = entryFlashLatches.get(port);
+						if (effect.restoreKind() == RestoreKind.ENTRY && entryValue != null) {
+							latches.put(port, entryValue);
+						}
+						else {
+							latches.remove(port);
+						}
+					}
+				}
+			}
+
+			for (int window : affected) {
+				MapperValue restored;
+				if (effect.restoreKind() == RestoreKind.SAVED) {
+					restored = MapperValue.symbolic(SymbolicMapping.SAVED);
+				}
+				else if (model.hasLegacyMapperLatches()) {
+					restored = recomputeLegacyWindow(window, modes, registers, model);
+				}
+				else if (model.hasFlashMapperLatches()) {
+					restored = recomputeFlashWindow(window, modes, latches, model);
+				}
+				else {
+					restored = entryMappings.get(window);
+				}
+				result.put(window, restored == null ?
+					MapperValue.symbolic(SymbolicMapping.ENTRY) : restored);
+			}
+			return new MapperState(result, entryMappings, registers, latches, modes,
+				entryMapperRegisters, entryFlashLatches, entryFlashModes);
+		}
+
+		private MapperState applyLegacy(BankWriteEffect effect, TiCalculatorModel model) {
+			Map<Integer, Set<Integer>> registers = new HashMap<>(mapperRegisters);
+			Set<Integer> modes = new LinkedHashSet<>(flashModes);
+			for (int rawPort : effect.ports()) {
+				int port = model.normalizedBankPort(rawPort);
+				if (port == 4) {
+					modes = effect.completeValues() && !effect.values().isEmpty() ?
+						effect.values().stream().map(value -> value & 1)
+							.collect(java.util.stream.Collectors.toCollection(LinkedHashSet::new)) :
+						new LinkedHashSet<>(Set.of(0, 1));
+					continue;
+				}
+				if (port != 2 && !(port == 0 && model == TiCalculatorModel.TI83)) {
+					continue;
+				}
+				if (effect.completeValues() && !effect.values().isEmpty()) {
+					LinkedHashSet<Integer> values = effect.values().stream()
+						.map(value -> port == 0 ? value & 0x10 : value & 0xff)
+						.collect(java.util.stream.Collectors.toCollection(LinkedHashSet::new));
+					if (values.size() <= MAX_VALUES) {
+						registers.put(port, values);
+					}
+					else {
+						registers.remove(port);
+					}
+				}
+				else {
+					registers.remove(port);
+				}
+			}
+
+			Map<Integer, MapperValue> result = new HashMap<>(mappings);
+			for (int window : model.switchableWindows()) {
+				MapperValue recomputed = recomputeLegacyWindow(window, modes, registers, model);
+				result.put(window, recomputed == null ?
+					MapperValue.symbolic(effect.dynamicMapping()) : recomputed);
+			}
+			return new MapperState(result, entryMappings, registers, flashLatches, modes,
+				entryMapperRegisters, entryFlashLatches, entryFlashModes);
+		}
+
+		private static MapperValue recomputeLegacyWindow(int window, Set<Integer> modes,
+				Map<Integer, Set<Integer>> registers, TiCalculatorModel model) {
+			Set<Integer> port2Values = registers.get(2);
+			Set<Integer> highValues = model == TiCalculatorModel.TI83 ? registers.get(0) : Set.of(0);
+			if (modes.isEmpty() || port2Values == null || highValues == null) {
+				return null;
+			}
+			LinkedHashSet<TiCalculatorModel.Page> pages = new LinkedHashSet<>();
+			for (int mode : modes) {
+				for (int port2 : port2Values) {
+					for (int high : highValues) {
+						TiCalculatorModel.Page page =
+							model.legacyMappedPage(window, port2, mode, (high & 0x10) != 0 ? 8 : 0);
+						if (page != null) {
+							pages.add(page);
+						}
+					}
+				}
+			}
+			return pages.isEmpty() || pages.size() > MAX_VALUES ? null :
+				new MapperValue(pages, Set.of());
 		}
 
 		private MapperState applyFlash(BankWriteEffect effect, TiCalculatorModel model) {
@@ -702,19 +903,19 @@ public class TiBankSwitchAnalyzer extends AbstractAnalyzer {
 			Map<Integer, MapperValue> result = new HashMap<>(mappings);
 			for (int window : affected) {
 				if (dynamic.contains(window)) {
-					result.put(window, MapperValue.symbolic(SymbolicMapping.DYNAMIC));
+					result.put(window, MapperValue.symbolic(effect.dynamicMapping()));
 					continue;
 				}
 				MapperValue recomputed = recomputeFlashWindow(window, modes, latches, model);
 				if (recomputed == null) {
-					result.put(window, MapperValue.symbolic(SymbolicMapping.DYNAMIC));
+					result.put(window, MapperValue.symbolic(effect.dynamicMapping()));
 				}
 				else {
 					result.put(window, recomputed);
 				}
 			}
-			return new MapperState(result, entryMappings, latches, modes, entryFlashLatches,
-				entryFlashModes);
+			return new MapperState(result, entryMappings, mapperRegisters, latches, modes,
+				entryMapperRegisters, entryFlashLatches, entryFlashModes);
 		}
 
 		private static MapperValue recomputeFlashWindow(int window, Set<Integer> modes,
@@ -774,12 +975,18 @@ public class TiBankSwitchAnalyzer extends AbstractAnalyzer {
 			for (int window : windows) {
 				result.put(window, MapperValue.symbolic(SymbolicMapping.DYNAMIC));
 			}
-			return new MapperState(result, entryMappings, flashLatches, flashModes,
-				entryFlashLatches, entryFlashModes);
+			return new MapperState(result, entryMappings, mapperRegisters, flashLatches,
+				flashModes, entryMapperRegisters, entryFlashLatches, entryFlashModes);
 		}
 
 		MapperState invalidatePorts(Collection<Integer> ports, TiCalculatorModel model) {
+			return invalidatePorts(ports, model, SymbolicMapping.DYNAMIC);
+		}
+
+		private MapperState invalidatePorts(Collection<Integer> ports, TiCalculatorModel model,
+				SymbolicMapping dynamicMapping) {
 			LinkedHashSet<Integer> windows = new LinkedHashSet<>();
+			Map<Integer, Set<Integer>> registers = new HashMap<>(mapperRegisters);
 			Map<Integer, MapperValue> latches = new HashMap<>(flashLatches);
 			Set<Integer> modes = new LinkedHashSet<>(flashModes);
 			for (int rawPort : ports) {
@@ -795,12 +1002,20 @@ public class TiBankSwitchAnalyzer extends AbstractAnalyzer {
 						latches.remove(port);
 					}
 				}
+				else if (model.hasLegacyMapperLatches()) {
+					if (port == 4) {
+						modes = new LinkedHashSet<>(Set.of(0, 1));
+					}
+					else if (port == 2 || port == 0) {
+						registers.remove(port);
+					}
+				}
 			}
 			Map<Integer, MapperValue> result = new HashMap<>(mappings);
 			windows.forEach(window ->
-				result.put(window, MapperValue.symbolic(SymbolicMapping.DYNAMIC)));
-			return new MapperState(result, entryMappings, latches, modes, entryFlashLatches,
-				entryFlashModes);
+				result.put(window, MapperValue.symbolic(dynamicMapping)));
+			return new MapperState(result, entryMappings, registers, latches, modes,
+				entryMapperRegisters, entryFlashLatches, entryFlashModes);
 		}
 
 		MapperState merge(MapperState other, TiCalculatorModel model) {
@@ -810,8 +1025,27 @@ public class TiBankSwitchAnalyzer extends AbstractAnalyzer {
 			entryModes.addAll(other.entryFlashModes);
 			return new MapperState(mergeMappings(mappings, other.mappings, model),
 				mergeMappings(entryMappings, other.entryMappings, model),
+				mergeRegisterMaps(mapperRegisters, other.mapperRegisters),
 				mergeValueMaps(flashLatches, other.flashLatches), modes,
+				mergeRegisterMaps(entryMapperRegisters, other.entryMapperRegisters),
 				mergeValueMaps(entryFlashLatches, other.entryFlashLatches), entryModes);
+		}
+
+		private static Map<Integer, Set<Integer>> mergeRegisterMaps(
+				Map<Integer, Set<Integer>> left, Map<Integer, Set<Integer>> right) {
+			Map<Integer, Set<Integer>> result = new HashMap<>();
+			for (Map.Entry<Integer, Set<Integer>> entry : left.entrySet()) {
+				Set<Integer> otherValues = right.get(entry.getKey());
+				if (otherValues == null) {
+					continue;
+				}
+				LinkedHashSet<Integer> merged = new LinkedHashSet<>(entry.getValue());
+				merged.addAll(otherValues);
+				if (merged.size() <= MAX_VALUES) {
+					result.put(entry.getKey(), merged);
+				}
+			}
+			return result;
 		}
 
 		private static Map<Integer, MapperValue> mergeValueMaps(
@@ -916,11 +1150,20 @@ public class TiBankSwitchAnalyzer extends AbstractAnalyzer {
 			work.clear();
 			functionMapperEffects.clear();
 			mapperCallSummaries.clear();
-			seed(defaultSpace.getAddress(model.resetProgramCounter()), MapperState.reset(model));
-			for (int vector = 0; vector <= 0x38; vector += 8) {
-				if (vector != model.resetProgramCounter()) {
-					seed(defaultSpace.getAddress(vector), MapperState.entry(model));
-				}
+			Address reset = defaultSpace.getAddress(model.resetProgramCounter());
+			seed(reset, MapperState.reset(model));
+			// Keep useful analysis for truncated flash images and small test programs that
+			// contain the fixed page at zero but omit the ASIC's 8000h reset entry.
+			Address zero = defaultSpace.getAddress(0);
+			if (listing.getInstructionAt(reset) == null && listing.getInstructionAt(zero) != null) {
+				seed(zero, MapperState.reset(model));
+			}
+			// RST 08h through RST 30h are ordinary software call targets and therefore
+			// inherit the caller's mapper state.  Only RST 38h is also the maskable
+			// interrupt entry point, which can be reached independently with whichever
+			// mapping was active in interrupted code.
+			if (model.resetProgramCounter() != 0x38) {
+				seed(defaultSpace.getAddress(0x38), MapperState.entry(model));
 			}
 
 			while (!work.isEmpty()) {
@@ -980,7 +1223,7 @@ public class TiBankSwitchAnalyzer extends AbstractAnalyzer {
 					continue;
 				}
 				BankWriteEffect refined = new BankWriteEffect(ports, output.values(),
-					!output.unknownValue(), selections, previous.restoreKind());
+					!output.unknownValue(), selections, previous.restoreKind(), previous.provenance());
 				if (refined.equals(previous)) {
 					continue;
 				}
@@ -1018,51 +1261,57 @@ public class TiBankSwitchAnalyzer extends AbstractAnalyzer {
 				return List.of();
 			}
 			List<List<Address>> byteCandidates = new ArrayList<>();
+			LinkedHashSet<String> relationalKeys = new LinkedHashSet<>();
+			boolean concretePossible = true;
 			for (int byteOffset = 0; byteOffset < size; byteOffset++) {
 				int logical = (logicalStart + byteOffset) & 0xffff;
 				List<Address> mapped = mapMemoryByte(logical, state);
+				int window = logical / TiCalculatorModel.PAGE_SIZE;
+				Set<SymbolicMapping> symbolic = state.symbolic(window);
+				for (SymbolicMapping mapping : symbolic) {
+					relationalKeys.add("bank:%s:win%d:%04X:%d".formatted(
+						mapping.relationKey(), window, logicalStart, size));
+				}
 				if (mapped.isEmpty()) {
-					int window = logical / TiCalculatorModel.PAGE_SIZE;
-					Set<SymbolicMapping> symbolic = state.symbolic(window);
 					if (symbolic.isEmpty()) {
 						return List.of();
 					}
-					List<TiPcodeAbstractInterpreter.MemoryCell> relational = new ArrayList<>();
-					for (SymbolicMapping mapping : symbolic) {
-						relational.add(new TiPcodeAbstractInterpreter.MemoryCell(
-							"bank:%s:win%d:%04X:%d".formatted(mapping.name().toLowerCase(Locale.ROOT),
-								window, logicalStart, size), null));
-					}
-					return relational;
+					concretePossible = false;
+					continue;
 				}
 				byteCandidates.add(mapped);
 			}
 
-			List<List<Address>> combinations = new ArrayList<>();
-			buildAddressCombinations(byteCandidates, 0, new ArrayList<>(), combinations);
 			List<TiPcodeAbstractInterpreter.MemoryCell> result = new ArrayList<>();
-			for (List<Address> combination : combinations) {
-				String key = combination.stream().map(Address::toString)
-					.collect(java.util.stream.Collectors.joining(",", "mem:", ""));
-				byte[] concrete = new byte[size];
-				boolean immutable = true;
-				for (int index = 0; index < combination.size(); index++) {
-					Address address = combination.get(index);
-					MemoryBlock block = program.getMemory().getBlock(address);
-					if (block == null || block.isWrite()) {
-						immutable = false;
-						break;
+			if (concretePossible) {
+				List<List<Address>> combinations = new ArrayList<>();
+				buildAddressCombinations(byteCandidates, 0, new ArrayList<>(), combinations);
+				for (List<Address> combination : combinations) {
+					String key = combination.stream().map(Address::toString)
+						.collect(java.util.stream.Collectors.joining(",", "mem:", ""));
+					byte[] concrete = new byte[size];
+					boolean immutable = true;
+					for (int index = 0; index < combination.size(); index++) {
+						Address address = combination.get(index);
+						MemoryBlock block = program.getMemory().getBlock(address);
+						if (block == null || block.isWrite()) {
+							immutable = false;
+							break;
+						}
+						try {
+							concrete[index] = program.getMemory().getByte(address);
+						}
+						catch (MemoryAccessException e) {
+							immutable = false;
+							break;
+						}
 					}
-					try {
-						concrete[index] = program.getMemory().getByte(address);
-					}
-					catch (MemoryAccessException e) {
-						immutable = false;
-						break;
-					}
+					result.add(new TiPcodeAbstractInterpreter.MemoryCell(key,
+						immutable ? concrete : null));
 				}
-				result.add(new TiPcodeAbstractInterpreter.MemoryCell(key,
-					immutable ? concrete : null));
+			}
+			for (String key : relationalKeys) {
+				result.add(new TiPcodeAbstractInterpreter.MemoryCell(key, null));
 			}
 			return result;
 		}
@@ -1131,10 +1380,19 @@ public class TiBankSwitchAnalyzer extends AbstractAnalyzer {
 				}
 			}
 			LinkedHashSet<Address> mappedTargets = new LinkedHashSet<>();
+			boolean hasSymbolicTarget = false;
 			for (Address target : targets) {
+				Address logical = logicalAddress(target);
+				int window = logical == null ? -1 :
+					(int) (logical.getUnsignedOffset() / TiCalculatorModel.PAGE_SIZE);
+				boolean symbolicTarget = isSwitchableWindow(window) &&
+					!state.symbolic(window).isEmpty();
+				hasSymbolicTarget |= symbolicTarget;
 				List<Address> mapped = mapTarget(target, state);
 				if (mapped.isEmpty()) {
-					mappedTargets.add(target);
+					if (!symbolicTarget) {
+						mappedTargets.add(target);
+					}
 				}
 				else {
 					for (Address candidate : mapped) {
@@ -1150,8 +1408,8 @@ public class TiBankSwitchAnalyzer extends AbstractAnalyzer {
 						TiCalculatorModel.PAGE_SIZE)));
 			}
 			if (targets.isEmpty()) {
-				return model.hasFlashMapperLatches() ?
-					state.invalidatePorts(List.of(4, 5, 6, 7), model) :
+				return model.hasRetainedMapperState() ?
+					state.invalidatePorts(Arrays.stream(model.retainedMapperPorts()).boxed().toList(), model) :
 					state.invalidate(model.switchableWindows());
 			}
 			MapperState result = null;
@@ -1167,12 +1425,18 @@ public class TiBankSwitchAnalyzer extends AbstractAnalyzer {
 						result = result == null ? state : result.merge(state, model);
 						continue;
 					}
-					return model.hasFlashMapperLatches() ?
-						state.invalidatePorts(List.of(4, 5, 6, 7), model) :
+					return model.hasRetainedMapperState() ?
+						state.invalidatePorts(Arrays.stream(model.retainedMapperPorts()).boxed().toList(), model) :
 						state.invalidate(model.switchableWindows());
 				}
 				MapperState returned = summarizeMapperCall(function, state, active, depth);
 				result = result == null ? returned : result.merge(returned, model);
+			}
+			if (hasSymbolicTarget) {
+				MapperState unknown = model.hasRetainedMapperState() ?
+					state.invalidatePorts(Arrays.stream(model.retainedMapperPorts()).boxed().toList(), model) :
+					state.invalidate(model.switchableWindows());
+				result = result == null ? unknown : result.merge(unknown, model);
 			}
 			return result == null ? state : result;
 		}
@@ -1193,11 +1457,12 @@ public class TiBankSwitchAnalyzer extends AbstractAnalyzer {
 				return cached;
 			}
 
+			MapperState functionEntry = entry.withEntrySnapshot();
 			Map<Address, MapperState> localStates = new HashMap<>();
 			ArrayDeque<Address> localWork = new ArrayDeque<>();
 			Set<Address> localQueued = new HashSet<>();
 			Address entryPoint = function.getEntryPoint();
-			localStates.put(entryPoint, entry);
+			localStates.put(entryPoint, functionEntry);
 			localWork.add(entryPoint);
 			localQueued.add(entryPoint);
 			MapperState returned = null;
@@ -1277,8 +1542,8 @@ public class TiBankSwitchAnalyzer extends AbstractAnalyzer {
 			if (!effect.ports().isEmpty()) {
 				return entry.invalidatePorts(effect.ports(), model);
 			}
-			return model.hasFlashMapperLatches() ?
-				entry.invalidatePorts(List.of(4, 5, 6, 7), model) :
+			return model.hasRetainedMapperState() ?
+				entry.invalidatePorts(Arrays.stream(model.retainedMapperPorts()).boxed().toList(), model) :
 				entry.invalidate(model.switchableWindows());
 		}
 
@@ -1337,6 +1602,7 @@ public class TiBankSwitchAnalyzer extends AbstractAnalyzer {
 				}
 				RefType type = reference.getReferenceType();
 				Set<TiCalculatorModel.Page> pages = state.pages(window);
+				Set<SymbolicMapping> symbolic = state.symbolic(window);
 				List<Reference> mappedReferences = new ArrayList<>();
 				if (pages != null) {
 					for (TiCalculatorModel.Page page : pages) {
@@ -1351,12 +1617,16 @@ public class TiBankSwitchAnalyzer extends AbstractAnalyzer {
 						disassembleOverlayTarget(mapped);
 					}
 				}
+				for (SymbolicMapping mapping : symbolic) {
+					targets.add("bank[%s,win%d,0x%04X]".formatted(
+						symbolicMappingName(mapping), window, logical.getUnsignedOffset()));
+				}
 				if ((reference.getSource() == SourceType.DEFAULT ||
 					reference.getSource() == SourceType.ANALYSIS) &&
 					reference.getToAddress().getAddressSpace().equals(defaultSpace)) {
 					references.delete(reference);
 				}
-				if (mappedReferences.size() == 1) {
+				if (mappedReferences.size() == 1 && symbolic.isEmpty()) {
 					references.setPrimary(mappedReferences.get(0), true);
 				}
 				if (type.isCall()) {
@@ -1436,19 +1706,16 @@ public class TiBankSwitchAnalyzer extends AbstractAnalyzer {
 								touchesSwitchable = true;
 							}
 							List<Address> mapped = mapMemoryByte(logicalOffset, state);
-							if (mapped.isEmpty()) {
-								Set<SymbolicMapping> symbolic = state.symbolic(window);
-								if (symbolic.isEmpty()) {
-									unknownMapping = true;
+							Set<SymbolicMapping> symbolic = state.symbolic(window);
+							if (!symbolic.isEmpty()) {
+								symbolicMapping = true;
+								for (SymbolicMapping mapping : symbolic) {
+									expressions.add("bank[%s,win%d,0x%04X]".formatted(
+										symbolicMappingName(mapping), window, logicalOffset));
 								}
-								else {
-									symbolicMapping = true;
-									for (SymbolicMapping mapping : symbolic) {
-											expressions.add("bank[%s,win%d,0x%04X]".formatted(
-											symbolicMappingName(mapping),
-											window, logicalOffset));
-									}
-								}
+							}
+							if (mapped.isEmpty() && symbolic.isEmpty()) {
+								unknownMapping = true;
 								continue;
 							}
 							for (Address address : mapped) {
