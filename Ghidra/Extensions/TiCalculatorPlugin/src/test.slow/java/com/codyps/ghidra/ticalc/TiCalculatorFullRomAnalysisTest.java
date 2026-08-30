@@ -45,6 +45,28 @@ public class TiCalculatorFullRomAnalysisTest extends AbstractGhidraHeadedIntegra
 				.toList();
 		}
 		assertFalse("No ROM images found in " + root, roms.isEmpty());
+		int shardIndex = 0;
+		int shardCount = 1;
+		String shard = System.getenv("TI_Z80_FULL_ANALYSIS_SHARD");
+		if (shard != null && !shard.isBlank()) {
+			String[] parts = shard.split("/", -1);
+			assertEquals("TI_Z80_FULL_ANALYSIS_SHARD must be INDEX/COUNT", 2, parts.length);
+			shardIndex = Integer.parseInt(parts[0]);
+			shardCount = Integer.parseInt(parts[1]);
+			assertTrue("Shard count must be positive", shardCount > 0);
+			assertTrue("Shard index must be in [0, count)",
+				shardIndex >= 0 && shardIndex < shardCount);
+			List<Path> allRoms = roms;
+			int selectedIndex = shardIndex;
+			int selectedCount = shardCount;
+			roms = java.util.stream.IntStream.range(0, allRoms.size())
+				.filter(index -> index % selectedCount == selectedIndex)
+				.mapToObj(allRoms::get)
+				.toList();
+			assertFalse("Shard " + shard + " selected no ROM images", roms.isEmpty());
+			System.out.printf("TI full ROM analysis shard: %d/%d (%d images)%n",
+				shardIndex, shardCount, roms.size());
+		}
 
 		long instructions = 0;
 		long functions = 0;
@@ -59,6 +81,7 @@ public class TiCalculatorFullRomAnalysisTest extends AbstractGhidraHeadedIntegra
 		long structuredAccesses = 0;
 		long uniqueAccesses = 0;
 		long ambiguousAccesses = 0;
+		long relationalAccesses = 0;
 		long unknownAccesses = 0;
 		long unknownAddressAccesses = 0;
 		long unknownImplicitAddressAccesses = 0;
@@ -69,6 +92,7 @@ public class TiCalculatorFullRomAnalysisTest extends AbstractGhidraHeadedIntegra
 		long indirectAccesses = 0;
 		long resolvedIndirectAccesses = 0;
 		long crossBoundaryAccesses = 0;
+		boolean expectsBanking = false;
 		List<String> dynamicExamples = new ArrayList<>();
 		List<String> unknownAddressExamples = new ArrayList<>();
 		List<String> errorExamples = new ArrayList<>();
@@ -76,6 +100,10 @@ public class TiCalculatorFullRomAnalysisTest extends AbstractGhidraHeadedIntegra
 		Map<String, Long> unknownImplicitKinds = new TreeMap<>();
 		Map<TiBankedMemoryAccessInfo.Reason, Long> unresolvedReasons =
 			new EnumMap<>(TiBankedMemoryAccessInfo.Reason.class);
+		Map<String, Map<TiBankedMemoryAccessInfo.Reason, Long>> unresolvedByModel =
+			new TreeMap<>();
+		Map<TiBankedMemoryAccessInfo.Role, Map<TiBankedMemoryAccessInfo.Reason, Long>>
+			unresolvedByRole = new EnumMap<>(TiBankedMemoryAccessInfo.Role.class);
 		for (Path rom : roms) {
 			System.out.println("TI full ROM analysis image: " + rom);
 			try (LoadResults<Program> results = ProgramLoader.builder()
@@ -84,6 +112,9 @@ public class TiCalculatorFullRomAnalysisTest extends AbstractGhidraHeadedIntegra
 					.load()) {
 				Program program = results.getPrimaryDomainObject(this);
 				try {
+					String modelName = program.getOptions(Program.PROGRAM_INFO)
+							.getString(TiCalculatorLoader.MODEL_PROPERTY, "");
+					expectsBanking |= TiCalculatorModel.parse(modelName).switchableWindows().length > 0;
 					int transaction = program.startTransaction("full TI ROM analysis");
 					try {
 						AutoAnalysisManager manager = AutoAnalysisManager.getAnalysisManager(program);
@@ -155,9 +186,20 @@ public class TiCalculatorFullRomAnalysisTest extends AbstractGhidraHeadedIntegra
 								switch (access.resolution()) {
 									case UNIQUE -> uniqueAccesses++;
 									case AMBIGUOUS -> ambiguousAccesses++;
-									case UNKNOWN -> {
-										unknownAccesses++;
-										unresolvedReasons.merge(access.reason(), 1L, Long::sum);
+									case RELATIONAL -> {
+										relationalAccesses++;
+										assertFalse("relational access lacks an expression at " +
+											instruction.getMinAddress(), access.expressions().isEmpty());
+									}
+					case UNKNOWN -> {
+						unknownAccesses++;
+						unresolvedReasons.merge(access.reason(), 1L, Long::sum);
+						unresolvedByModel.computeIfAbsent(modelName,
+							ignored -> new EnumMap<>(TiBankedMemoryAccessInfo.Reason.class))
+							.merge(access.reason(), 1L, Long::sum);
+						unresolvedByRole.computeIfAbsent(access.role(),
+							ignored -> new EnumMap<>(TiBankedMemoryAccessInfo.Reason.class))
+							.merge(access.reason(), 1L, Long::sum);
 										if (access.role() == TiBankedMemoryAccessInfo.Role.MEMORY) {
 											unknownMemoryAccesses++;
 										}
@@ -227,7 +269,7 @@ public class TiCalculatorFullRomAnalysisTest extends AbstractGhidraHeadedIntegra
 			"TI full ROM analysis: images=%d instructions=%d functions=%d errors=%d " +
 				"bankWrites=%d dynamicBankWrites=%d restoredBankWrites=%d bankedAccesses=%d " +
 				"overlayInstructions=%d overlayFlowReferences=%d structuredInstructions=%d " +
-				"structuredAccesses=%d unique=%d ambiguous=%d unknown=%d " +
+			"structuredAccesses=%d unique=%d ambiguous=%d relational=%d unknown=%d " +
 				"unknownAddress=%d unknownImplicit=%d unknownOperand=%d unknownMapping=%d " +
 				"unknownMemory=%d unknownStack=%d " +
 				"indirect=%d " +
@@ -235,7 +277,7 @@ public class TiCalculatorFullRomAnalysisTest extends AbstractGhidraHeadedIntegra
 			roms.size(), instructions, functions, errors, bankWrites, dynamicBankWrites,
 			restoredBankWrites, bankedAccesses, overlayInstructions, overlayFlowReferences,
 			structuredAccessInstructions, structuredAccesses, uniqueAccesses, ambiguousAccesses,
-			unknownAccesses, unknownAddressAccesses, unknownImplicitAddressAccesses,
+			relationalAccesses, unknownAccesses, unknownAddressAccesses, unknownImplicitAddressAccesses,
 			unknownOperandAddressAccesses, unknownMappingAccesses, unknownMemoryAccesses,
 			unknownStackAccesses, indirectAccesses,
 			resolvedIndirectAccesses, crossBoundaryAccesses);
@@ -248,13 +290,20 @@ public class TiCalculatorFullRomAnalysisTest extends AbstractGhidraHeadedIntegra
 		System.out.println("TI unknown operand kinds: " + unknownOperandKinds);
 		System.out.println("TI unknown implicit kinds: " + unknownImplicitKinds);
 		System.out.println("TI unresolved reasons: " + unresolvedReasons);
+		System.out.println("TI unresolved by model: " + unresolvedByModel);
+		System.out.println("TI unresolved by role: " + unresolvedByRole);
 		for (String example : errorExamples) {
 			System.out.println("TI analysis error: " + example);
 		}
-		assertTrue("No bank writes were recognized", bankWrites > 0);
-		assertTrue("No bank-qualified accesses were created", bankedAccesses > 0);
-		assertTrue("No overlay code was reached", overlayInstructions > 0);
-		assertTrue("No overlay control-flow references were created", overlayFlowReferences > 0);
+		// A single historical image can legitimately expose mapper writes without reaching a
+		// switched overlay from its reset/vector roots. The aggregate corpus is expected to cover
+		// the complete banked-code path.
+		if (expectsBanking && roms.size() > 1 && shardCount == 1) {
+			assertTrue("No bank writes were recognized", bankWrites > 0);
+			assertTrue("No bank-qualified accesses were created", bankedAccesses > 0);
+			assertTrue("No overlay code was reached", overlayInstructions > 0);
+			assertTrue("No overlay control-flow references were created", overlayFlowReferences > 0);
+		}
 		assertTrue("No structured p-code memory accesses were recorded", structuredAccesses > 0);
 		assertTrue("No indirect p-code memory accesses were recorded", indirectAccesses > 0);
 		assertTrue("No indirect p-code memory accesses were resolved", resolvedIndirectAccesses > 0);

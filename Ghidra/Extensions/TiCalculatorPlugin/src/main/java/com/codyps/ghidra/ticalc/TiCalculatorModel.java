@@ -148,6 +148,92 @@ enum TiCalculatorModel {
 		return normalizeBankPort(first) == normalizeBankPort(second);
 	}
 
+	boolean hasFlashMapperLatches() {
+		return switch (this) {
+			case TI83P, TI84P, TI83PSE, TI84PSE -> true;
+			default -> false;
+		};
+	}
+
+	int normalizedBankPort(int port) {
+		return normalizeBankPort(port);
+	}
+
+	int[] affectedWindows(int port) {
+		port = normalizeBankPort(port);
+		if (hasFlashMapperLatches()) {
+			return switch (port) {
+				case 4 -> new int[] { 1, 2, 3 };
+				case 5 -> new int[] { 3 };
+				case 6 -> new int[] { 1, 2 };
+				case 7 -> new int[] { 2, 3 };
+				default -> switchableWindows();
+			};
+		}
+		return switch (this) {
+			case TI85, TI86 -> port == 5 ? new int[] { 1 } :
+				port == 6 ? new int[] { 2 } : switchableWindows();
+			default -> switchableWindows();
+		};
+	}
+
+	Page decodeFlashLatch(int port, int value) {
+		if (!hasFlashMapperLatches()) {
+			return null;
+		}
+		port = normalizeBankPort(port);
+		value &= 0xff;
+		if (port == 5 && this != TI83P) {
+			return ram(value & 7);
+		}
+		if (port != 6 && port != 7) {
+			return null;
+		}
+		int romMask = switch (this) {
+			case TI83P -> 0x1f;
+			case TI84P -> 0x3f;
+			case TI83PSE, TI84PSE -> 0x7f;
+			default -> throw new AssertionError(this);
+		};
+		int ramFlag = this == TI83P ? 0x40 : 0x80;
+		int ramMask = this == TI83P ? 1 : 7;
+		return (value & ramFlag) != 0 ? ram(value & ramMask) : rom(value & romMask);
+	}
+
+	Page resetFlashLatch(int port) {
+		if (!hasFlashMapperLatches()) {
+			return null;
+		}
+		return switch (normalizeBankPort(port)) {
+			case 5 -> ram(0);
+			case 6 -> resetPage(2);
+			case 7 -> resetPage(3);
+			default -> null;
+		};
+	}
+
+	Page flashMappedPage(int window, int mode, Page pageA, Page pageB, Page pageC) {
+		if (!hasFlashMapperLatches() || window < 1 || window > 3) {
+			return null;
+		}
+		if ((mode & 1) == 0) {
+			return switch (window) {
+				case 1 -> pageA;
+				case 2 -> pageB;
+				case 3 -> this == TI83P ? ram(0) : pageC;
+				default -> null;
+			};
+		}
+		return switch (window) {
+			case 1 -> pageA == null ? null :
+				new Page(pageA.ram(), pageA.number() & ~1);
+			case 2 -> pageA == null ? null : this == TI83P ? pageA :
+				new Page(pageA.ram(), pageA.number() | 1);
+			case 3 -> pageB;
+			default -> null;
+		};
+	}
+
 	private int normalizeBankPort(int port) {
 		port &= 0xff;
 		if (this == TI82 || this == TI83) {

@@ -35,13 +35,27 @@ changes in an end-of-line comment.
 References conservatively include every mapping made possible by a model's mode
 register when that register's current value cannot be established statically.
 
+A complementary forward p-code interpreter carries a bounded abstract machine
+state through the reachable control-flow graph. It tracks constants and affine
+entry-register expressions through registers, instruction-local temporaries,
+writable RAM, mapper-qualified memory, stack slots, calls, and returns. This
+recovers values that the demand-driven resolver cannot see, such as a bank byte
+or pointer spilled to RAM and reloaded after a helper returns. Results from the
+forward pass refine mapper writes, after which mapper propagation and abstract
+execution are repeated once with the improved bank state. A function-local
+p-code pass uses canonical live-in registers and stack pointers, so unrelated
+call contexts cannot destroy balanced stack offsets or TI-OS IY relationships.
+Only the final interpreter runs this local pass; a preliminary pass used solely
+to refine bank writes does not repeat that work.
+
 The analyzer also propagates the selected pages forward through control flow.
 Reads, writes, calls, and jumps into a switchable window receive bank-qualified
 references and `TI banked` comments; a unique overlay reference is made primary,
 and reachable ROM overlay targets are disassembled. This applies to references
 made by overlay-resident code as well as reset-map code. Mapper-changing callees
-invalidate the affected state unless they are recognized as preserving or
-restoring it. Restart and interrupt entry points begin with a symbolic entry
+are summarized path-sensitively, including nested calls: exact effects are
+applied at the caller, while only genuinely dynamic affected windows become
+symbolic. Restart and interrupt entry points begin with a symbolic entry
 mapping because interrupt acceptance preserves whichever pages were active at
 runtime, rather than resetting them. Consequently, unresolved banked flows do
 not retain a misleading concrete reference into the reset-mapped page.
@@ -49,10 +63,17 @@ not retain a misleading concrete reference into the reset-mapped page.
 Every direct or computed RAM-space p-code access reached by the analyzer is also
 stored in the persistent `TI Banked Memory Accesses` instruction property. The
 public `TiBankedMemoryAnalysis.getAccessInfo` API reports the logical address
-candidates, mapper state, access role, unresolved reason, and byte-level
-physical destinations. Mapper states use `$entry` or `$saved` for relational
-values that are known to be restored but are not concrete pages. Access roles
+candidates, symbolic address expressions, mapper state, access role, unresolved reason, and byte-level
+physical destinations. Mapper states use `$entry`, `$saved`, or `$dynamic` for
+relational values that are preserved on entry, restored from saved state, or
+selected by a runtime mapper value. Access roles
 separate ordinary memory from explicit stack and control-stack traffic.
+Entry-relative stack and register-indirect accesses, and accesses through a
+symbolic mapper page, are reported as `RELATIONAL` instead of being collapsed
+into `UNKNOWN`; their expression strings preserve the runtime relationship for
+downstream analyzers. If a concrete or function-relative pointer cannot be
+recovered, instruction-live-in register provenance is retained as a
+`$runtime@address.REG` relationship rather than discarded.
 Byte-level results preserve accesses that cross a 16 KiB window
 boundary or wrap from `ffff` to `0000`; ambiguous and unknown accesses remain
 queryable even when no single Ghidra reference can represent them.
@@ -63,8 +84,8 @@ nested preserving calls, constant-returning helpers, and values saved and
 restored with balanced `PUSH`/`POP` operations retain their pointer value. The
 `TI-OS IY recovery` analyzer option defaults to `Auto-detect TI-OS`: the analyzer
 requires a disassembled `LD IY,flags` initialization matching the calculator
-family before applying the official TI-OS flags-base ABI at restart and
-interrupt entries. `Proof only` disables that ABI seed, while `Assume TI-OS ABI`
+family before applying the official TI-OS flags-base ABI at restart, interrupt,
+and analyzed function entries. `Proof only` disables that ABI seed, while `Assume TI-OS ABI`
 enables it explicitly. Z80 reset itself always leaves IY unknown. A recovered
 logical IY address remains useful when mapper state is unknown; in that case the
 property records the logical address but does not invent a physical overlay
@@ -72,5 +93,13 @@ destination.
 
 TI-81's 8 KiB RAM mirror is represented with a byte-mapped block. The flash
 models use their reset-time top-of-flash map and expose ports 4 through 7 with
-model-specific ROM/RAM page decoding. TI-73, TI-Nspire's TI-84 Plus mode, and
+model-specific ROM/RAM page decoding. Their mapper state retains the port 5/6/7
+page latches and port 4 mode bit, allowing a mode change to recompute all three
+windows instead of erasing otherwise known pages. TI-73, TI-Nspire's TI-84 Plus mode, and
 the eZ80-based TI-84 Plus CE family are not currently supported.
+
+The opt-in full-ROM integration test reads images from `TI_Z80_FULL_ANALYSIS`.
+Large local or CI corpora can be divided safely among independent Gradle
+processes or CI jobs by setting `TI_Z80_FULL_ANALYSIS_SHARD=INDEX/COUNT`, with a
+zero-based index. Sharding is deliberately performed between ROMs rather than
+by running concurrent analyzers against one mutable Ghidra program.

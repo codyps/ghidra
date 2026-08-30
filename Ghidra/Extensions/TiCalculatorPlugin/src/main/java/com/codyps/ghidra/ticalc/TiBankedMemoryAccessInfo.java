@@ -30,9 +30,9 @@ import ghidra.util.classfinder.ExtensionPoint;
 public final class TiBankedMemoryAccessInfo implements Saveable, ExtensionPoint {
 	public enum Kind { READ, WRITE }
 	public enum Role { MEMORY, STACK, CONTROL_STACK }
-	public enum Resolution { UNIQUE, AMBIGUOUS, UNKNOWN }
+	public enum Resolution { UNIQUE, AMBIGUOUS, RELATIONAL, UNKNOWN }
 	public enum Reason {
-		NONE, UNKNOWN_POINTER, PARTIAL_POINTER, UNKNOWN_MAPPER, SYMBOLIC_MAPPER,
+		NONE, UNKNOWN_POINTER, PARTIAL_POINTER, SYMBOLIC_POINTER, UNKNOWN_MAPPER, SYMBOLIC_MAPPER,
 		MULTIPLE_POINTERS, MULTIPLE_MAPPINGS
 	}
 
@@ -52,14 +52,24 @@ public final class TiBankedMemoryAccessInfo implements Saveable, ExtensionPoint 
 	/** A single direct or computed p-code memory access. */
 	public record Access(int pcodeOpIndex, int operandIndex, Kind kind, Role role, int size,
 			boolean indirect, Resolution resolution, Reason reason,
-			List<Integer> logicalAddresses, List<ByteDestination> destinations) {
+			List<Integer> logicalAddresses, List<String> expressions,
+			List<ByteDestination> destinations) {
 		public Access {
 			Objects.requireNonNull(kind);
 			Objects.requireNonNull(role);
 			Objects.requireNonNull(resolution);
 			Objects.requireNonNull(reason);
 			logicalAddresses = logicalAddresses.stream().map(value -> value & 0xffff).toList();
+			expressions = List.copyOf(expressions);
 			destinations = List.copyOf(destinations);
+		}
+
+		/** Compatibility constructor for callers without relational destinations. */
+		public Access(int pcodeOpIndex, int operandIndex, Kind kind, Role role, int size,
+				boolean indirect, Resolution resolution, Reason reason,
+				List<Integer> logicalAddresses, List<ByteDestination> destinations) {
+			this(pcodeOpIndex, operandIndex, kind, role, size, indirect, resolution, reason,
+				logicalAddresses, List.of(), destinations);
 		}
 
 		/** Compatibility constructor for callers that do not distinguish access roles or causes. */
@@ -68,7 +78,7 @@ public final class TiBankedMemoryAccessInfo implements Saveable, ExtensionPoint 
 				List<ByteDestination> destinations) {
 			this(pcodeOpIndex, operandIndex, kind, Role.MEMORY, size, indirect, resolution,
 				legacyReason(resolution, logicalAddresses, destinations),
-				logicalAddresses, destinations);
+				logicalAddresses, List.of(), destinations);
 		}
 	}
 
@@ -130,20 +140,22 @@ public final class TiBankedMemoryAccessInfo implements Saveable, ExtensionPoint 
 				.map(destination -> "%d,%04X,%s".formatted(destination.byteOffset(),
 					destination.logicalAddress(), destination.addressText()))
 				.collect(java.util.stream.Collectors.joining("~"));
-		return "%d|%d|%s|%s|%d|%s|%s|%s|%s|%s".formatted(access.pcodeOpIndex(),
+		String expressions = String.join("~", access.expressions());
+		return "%d|%d|%s|%s|%d|%s|%s|%s|%s|%s|%s".formatted(access.pcodeOpIndex(),
 			access.operandIndex(), access.kind().name(), access.role().name(), access.size(),
 			access.indirect(), access.resolution().name(), access.reason().name(), logical,
-			destinations);
+			expressions, destinations);
 	}
 
 	private static Access decodeAccess(String text) {
 		String[] fields = text.split("\\|", -1);
-		if (fields.length != 8 && fields.length != 10) {
+		if (fields.length != 8 && fields.length != 10 && fields.length != 11) {
 			throw new IllegalArgumentException("Invalid TI banked-memory access property: " + text);
 		}
 		boolean legacy = fields.length == 8;
 		int logicalIndex = legacy ? 6 : 8;
-		int destinationIndex = legacy ? 7 : 9;
+		int expressionIndex = fields.length == 11 ? 9 : -1;
+		int destinationIndex = legacy ? 7 : fields.length == 11 ? 10 : 9;
 		List<Integer> logical = fields[logicalIndex].isEmpty() ? List.of() :
 			Arrays.stream(fields[logicalIndex].split(","))
 					.map(value -> Integer.parseInt(value, 16)).toList();
@@ -153,18 +165,20 @@ public final class TiBankedMemoryAccessInfo implements Saveable, ExtensionPoint 
 				return new ByteDestination(Integer.parseInt(parts[0]),
 					Integer.parseInt(parts[1], 16), parts[2]);
 			}).toList();
+		List<String> expressions = expressionIndex < 0 || fields[expressionIndex].isEmpty() ?
+			List.of() : List.of(fields[expressionIndex].split("~"));
 		if (legacy) {
 			Resolution resolution = Resolution.valueOf(fields[5]);
 			return new Access(Integer.parseInt(fields[0]), Integer.parseInt(fields[1]),
 				Kind.valueOf(fields[2]), Role.MEMORY, Integer.parseInt(fields[3]),
 				Boolean.parseBoolean(fields[4]), resolution,
 				legacyReason(resolution, logical, destinations),
-				logical, destinations);
+				logical, List.of(), destinations);
 		}
 		return new Access(Integer.parseInt(fields[0]), Integer.parseInt(fields[1]),
 			Kind.valueOf(fields[2]), Role.valueOf(fields[3]), Integer.parseInt(fields[4]),
 			Boolean.parseBoolean(fields[5]), Resolution.valueOf(fields[6]),
-			Reason.valueOf(fields[7]), logical, destinations);
+			Reason.valueOf(fields[7]), logical, expressions, destinations);
 	}
 
 	private static Reason legacyReason(Resolution resolution, List<Integer> logical,

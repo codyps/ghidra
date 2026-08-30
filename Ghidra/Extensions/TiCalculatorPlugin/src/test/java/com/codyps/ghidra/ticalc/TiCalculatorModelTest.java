@@ -182,6 +182,26 @@ public class TiCalculatorModelTest {
 	}
 
 	@Test
+	public void recomputesFlashWindowsFromModeAndRetainedLatches() {
+		TiCalculatorModel model = TiCalculatorModel.TI84P;
+		var pageA = model.decodeFlashLatch(6, 3);
+		var pageB = model.decodeFlashLatch(7, 4);
+		var pageC = model.decodeFlashLatch(5, 2);
+		assertEquals(TiCalculatorModel.rom(2), model.flashMappedPage(1, 1,
+			pageA, pageB, pageC));
+		assertEquals(TiCalculatorModel.rom(3), model.flashMappedPage(2, 1,
+			pageA, pageB, pageC));
+		assertEquals(TiCalculatorModel.rom(4), model.flashMappedPage(3, 1,
+			pageA, pageB, pageC));
+		assertEquals(TiCalculatorModel.rom(3), model.flashMappedPage(1, 0,
+			pageA, pageB, pageC));
+		assertEquals(TiCalculatorModel.rom(4), model.flashMappedPage(2, 0,
+			pageA, pageB, pageC));
+		assertEquals(TiCalculatorModel.ram(2), model.flashMappedPage(3, 0,
+			pageA, pageB, pageC));
+	}
+
+	@Test
 	public void identifiesEveryMapperControlPortWithoutFoldingLaterAsicRegisters() {
 		assertTrue(TiCalculatorModel.TI82.isBankControlPort(4));
 		assertTrue(TiCalculatorModel.TI83.isBankControlPort(0));
