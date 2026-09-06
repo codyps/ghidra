@@ -33,14 +33,91 @@ import ghidra.util.task.TaskMonitor;
 
 /** Opt-in end-to-end validation against locally supplied, non-distributable ROM images. */
 public class TiCalculatorFullRomAnalysisTest extends AbstractGhidraHeadedIntegrationTest {
+	private static Map<String, String> accessReasons(com.google.gson.JsonObject accesses) {
+		Map<String, String> result = new HashMap<>();
+		accesses.entrySet().forEach(entry -> {
+			Map<String, Integer> occurrences = new HashMap<>();
+			for (var item : entry.getValue().getAsJsonArray()) {
+				var access = item.getAsJsonObject();
+				String identity = entry.getKey();
+				for (String field : List.of("pcodeOpIndex", "kind", "role", "size")) {
+					identity += "/" + access.get(field).getAsString();
+				}
+				int ordinal = occurrences.merge(identity, 1, Integer::sum);
+				result.put(identity + "/" + ordinal, access.get("reason").getAsString());
+			}
+		});
+		return result;
+	}
+
+	private static void assertRootedCoverageRetained(com.google.gson.JsonObject before,
+			com.google.gson.JsonObject after) {
+		Map<String, String> current = accessReasons(after);
+		accessReasons(before).forEach((identity, reason) -> {
+			if (!reason.equals("UNREACHED")) {
+				assertTrue("Lost rooted access: " + identity, current.containsKey(identity));
+				assertNotEquals("Lost rooted access: " + identity, "UNREACHED", current.get(identity));
+			}
+		});
+	}
+
+	@Test
+	public void baselineCoverageUsesStableAccessIdentity() {
+		String access = "{\"pcodeOpIndex\":0,\"kind\":\"READ\",\"role\":\"MEMORY\",\"size\":1,\"reason\":\"NONE\",\"operandIndex\":-1}";
+		var before = com.google.gson.JsonParser.parseString("{\"ram:0000\":[" + access + "],\"ram:0001\":[" +
+			access.replace("NONE", "UNREACHED") + "]}").getAsJsonObject();
+		var after = com.google.gson.JsonParser.parseString("{\"ram:0000\":[" +
+			access.replace("-1", "0") + "]}").getAsJsonObject();
+		assertRootedCoverageRetained(before, after);
+		assertThrows(AssertionError.class, () -> assertRootedCoverageRetained(before, new com.google.gson.JsonObject()));
+		after.getAsJsonArray("ram:0000").get(0).getAsJsonObject().addProperty("reason", "UNREACHED");
+		assertThrows(AssertionError.class, () -> assertRootedCoverageRetained(before, after));
+	}
+
+	private static int eligibleAccessCount(Program program, Instruction instruction) {
+		var space = program.getAddressFactory().getDefaultAddressSpace();
+		int count = 0;
+		for (PcodeOp op : instruction.getPcode()) {
+			int code = op.getOpcode();
+			if (code == PcodeOp.LOAD || code == PcodeOp.STORE) {
+				if (op.getInput(0).isConstant() && op.getInput(0).getOffset() == space.getSpaceID()) {
+					count++;
+				}
+				continue;
+			}
+			if (code == PcodeOp.BRANCH || code == PcodeOp.CBRANCH || code == PcodeOp.BRANCHIND ||
+				code == PcodeOp.CALL || code == PcodeOp.CALLIND || code == PcodeOp.RETURN) {
+				continue;
+			}
+			for (var input : op.getInputs()) {
+				if (input.isAddress() && input.getAddress().getAddressSpace().equals(space)) {
+					count++;
+				}
+			}
+			var output = op.getOutput();
+			if (output != null && output.isAddress() && output.getAddress().getAddressSpace().equals(space)) {
+				count++;
+			}
+		}
+		return count;
+	}
+
 	@Test
 	public void completelyAnalyzesConfiguredRomCorpus() throws Exception {
 		String configured = System.getenv("TI_Z80_FULL_ANALYSIS");
 		Assume.assumeNotNull(configured);
 		Path root = Path.of(configured);
+		boolean auditInstructions = !"0".equals(System.getenv("TI_Z80_AUDIT_INSTRUCTIONS"));
+		com.google.gson.JsonObject knownErrors;
+		try (var stream = getClass().getResourceAsStream("/ti-rom-known-errors.json")) {
+			assertNotNull("Missing reviewed disassembly-error baseline", stream);
+			knownErrors = com.google.gson.JsonParser.parseReader(new java.io.InputStreamReader(
+				stream, java.nio.charset.StandardCharsets.UTF_8)).getAsJsonObject();
+		}
 		List<Path> roms;
 		try (var paths = Files.walk(root)) {
-			roms = paths.filter(path -> path.getFileName().toString().endsWith(".bin"))
+			roms = paths.filter(Files::isRegularFile)
+				.filter(path -> path.getFileName().toString().toLowerCase(Locale.ROOT).endsWith(".bin"))
 				.sorted()
 				.toList();
 		}
@@ -109,6 +186,7 @@ public class TiCalculatorFullRomAnalysisTest extends AbstractGhidraHeadedIntegra
 			System.out.println("TI full ROM analysis image: " + rom);
 			try (LoadResults<Program> results = ProgramLoader.builder()
 					.source(rom.toFile())
+					.language("z80:LE:16:default")
 					.loaders(TiCalculatorLoader.class)
 					.load()) {
 				Program program = results.getPrimaryDomainObject(this);
@@ -116,6 +194,14 @@ public class TiCalculatorFullRomAnalysisTest extends AbstractGhidraHeadedIntegra
 					String modelName = program.getOptions(Program.PROGRAM_INFO)
 							.getString(TiCalculatorLoader.MODEL_PROPERTY, "");
 					TiCalculatorModel calculatorModel = TiCalculatorModel.parse(modelName);
+					long imageStarted = System.nanoTime();
+					Map<String, Object> accessReport = new TreeMap<>();
+					Map<String, Object> instructionReport = new TreeMap<>();
+					Map<String, Object> auditReport = new TreeMap<>();
+					Map<String, Long> auditCounts = new TreeMap<>();
+					List<String> imageErrors = new ArrayList<>();
+					long eligibleAccesses = 0;
+					long uncoveredAccesses = 0;
 					expectsBanking |= calculatorModel.switchableWindows().length > 0;
 					Set<Integer> switchableWindows = Arrays.stream(calculatorModel.switchableWindows())
 						.boxed().collect(java.util.stream.Collectors.toSet());
@@ -141,6 +227,8 @@ public class TiCalculatorFullRomAnalysisTest extends AbstractGhidraHeadedIntegra
 							.getBookmarksIterator(BookmarkType.ERROR);
 					while (errorIterator.hasNext()) {
 						Bookmark bookmark = errorIterator.next();
+						imageErrors.add("%s [%s] %s".formatted(bookmark.getAddress(),
+							bookmark.getCategory(), bookmark.getComment()));
 						if (errorExamples.size() < 100) {
 							errorExamples.add("%s:%s [%s] %s".formatted(rom.getFileName(),
 								bookmark.getAddress(), bookmark.getCategory(), bookmark.getComment()));
@@ -177,6 +265,36 @@ public class TiCalculatorFullRomAnalysisTest extends AbstractGhidraHeadedIntegra
 						Optional<TiBankedMemoryAccessInfo> accessInfo =
 							TiBankedMemoryAnalysis.getAccessInfo(program,
 								instruction.getMinAddress());
+						int eligible = eligibleAccessCount(program, instruction);
+						eligibleAccesses += eligible;
+						List<TiBankedMemoryAccessInfo.Access> recorded = accessInfo
+							.map(TiBankedMemoryAccessInfo::accesses).orElse(List.of());
+						if (auditInstructions) {
+							Map<String, Object> detail = new TreeMap<>();
+							detail.put("text", instruction.toString());
+							detail.put("bytes", java.util.HexFormat.of().formatHex(instruction.getBytes()));
+							detail.put("flowType", instruction.getFlowType().toString());
+							detail.put("flows", Arrays.stream(instruction.getFlows()).map(Object::toString).toList());
+							detail.put("fallThrough", Objects.toString(instruction.getFallThrough(), ""));
+							Function function = program.getFunctionManager().getFunctionContaining(instruction.getMinAddress());
+							detail.put("function", function == null ? "" : function.getEntryPoint().toString());
+							detail.put("comment", Objects.toString(instruction.getComment(CommentType.EOL), ""));
+							accessInfo.ifPresent(info -> detail.put("mapper", info.mapperState()));
+							instructionReport.put(instruction.getMinAddress().toString(), detail);
+						}
+						assertEquals("Missing access metadata at " + instruction.getMinAddress(),
+							eligible, recorded.size());
+						uncoveredAccesses += recorded.stream().filter(access ->
+							access.reason() == TiBankedMemoryAccessInfo.Reason.UNREACHED).count();
+						if (eligible > 0) {
+							accessReport.put(instruction.getMinAddress().toString(), recorded);
+							var audits = recorded.stream().map(TiBankedMemoryAccessInfo.Access::audit).toList();
+							auditReport.put(instruction.getMinAddress().toString(), audits);
+							for (var audit : audits) {
+								auditCounts.merge(audit.coverage() + "/pointer/" + audit.pointer(), 1L, Long::sum);
+								auditCounts.merge(audit.coverage() + "/mapper/" + audit.mapper(), 1L, Long::sum);
+							}
+						}
 						if (accessInfo.isPresent()) {
 							structuredAccessInstructions++;
 							for (TiBankedMemoryAccessInfo.Access access :
@@ -238,8 +356,8 @@ public class TiCalculatorFullRomAnalysisTest extends AbstractGhidraHeadedIntegra
 								}
 								if (access.indirect()) {
 									indirectAccesses++;
-									if (access.resolution() !=
-										TiBankedMemoryAccessInfo.Resolution.UNKNOWN) {
+									if (access.resolution() == TiBankedMemoryAccessInfo.Resolution.UNIQUE ||
+										access.resolution() == TiBankedMemoryAccessInfo.Resolution.AMBIGUOUS) {
 										resolvedIndirectAccesses++;
 									}
 								}
@@ -264,6 +382,83 @@ public class TiCalculatorFullRomAnalysisTest extends AbstractGhidraHeadedIntegra
 								overlayFlowReferences++;
 							}
 						}
+					}
+					Map<String, Object> report = new TreeMap<>();
+					String hash = program.getOptions(Program.PROGRAM_INFO).getString("TI ROM input SHA-256", "");
+					report.put("sha256", hash);
+					report.put("model", modelName);
+					report.put("instructions", imageInstructions);
+					report.put("functions", imageFunctions);
+					report.put("eligibleAccesses", eligibleAccesses);
+					report.put("uncoveredAccesses", uncoveredAccesses);
+					report.put("errors", program.getBookmarkManager().getBookmarkCount(BookmarkType.ERROR));
+					report.put("errorDetails", imageErrors);
+					report.put("elapsedMillis", (System.nanoTime() - imageStarted) / 1_000_000);
+					report.put("accesses", accessReport);
+					report.put("auditSchemaVersion", 1);
+					report.put("audit", auditReport);
+					report.put("auditCounts", auditCounts);
+					Map<String, String> flowFrontiers = new TreeMap<>();
+					var frontierMap = program.getUsrPropertyManager().getStringPropertyMap(
+						TiBankedMemoryAnalysis.FLOW_FRONTIERS);
+					if (frontierMap != null) {
+						var frontierAddresses = frontierMap.getPropertyIterator();
+						while (frontierAddresses.hasNext()) {
+							var address = frontierAddresses.next();
+							flowFrontiers.put(address.toString(), frontierMap.getString(address));
+						}
+					}
+					report.put("flowFrontiers", flowFrontiers);
+					report.put("refinementRounds", program.getOptions(Program.PROGRAM_INFO)
+						.getInt("TI Analysis Refinement Rounds", 0));
+					report.put("executionDiagnostics", program.getOptions(Program.PROGRAM_INFO)
+						.getString("TI Abstract Execution Diagnostics", ""));
+					report.put("backwardRecoveryBudgetExhaustions", program.getOptions(Program.PROGRAM_INFO)
+						.getLong("TI Backward Recovery Budget Exhaustions", 0));
+					report.put("mapperSummaryBudgetExhaustions", program.getOptions(Program.PROGRAM_INFO)
+						.getLong("TI Mapper Summary Budget Exhaustions", 0));
+					assertFalse("Unexpected p-code execution fallback in " + rom + ": " +
+						report.get("executionDiagnostics"), report.get("executionDiagnostics")
+						.toString().contains("pcodeFallback/"));
+					if (auditInstructions) {
+						report.put("instructionsDetail", instructionReport);
+					}
+					Path reports = Path.of(System.getenv().getOrDefault("TI_Z80_ANALYSIS_REPORT_DIR",
+						"build/ti-rom-analysis"));
+					Files.createDirectories(reports);
+					Files.writeString(reports.resolve(hash + ".json"),
+						new com.google.gson.GsonBuilder().setPrettyPrinting().create().toJson(report));
+					if (hash.equals("13c609db30c4029f68cd3eb0315a491a493e2ca25a37e930291c3af449531f3c")) {
+						assertTrue("TI-83 Plus boot RAM transfer was not recovered",
+							flowFrontiers.getOrDefault("WIN2_ROM_1F::80fa", "").contains("SUMMARIZED_COPIED_BOOT"));
+						var bootAccess = TiBankedMemoryAnalysis.getAccessInfo(program,
+							program.getAddressFactory().getAddress("WIN1_ROM_1F::410e")).orElseThrow();
+						assertNotEquals(TiBankedMemoryAccessInfo.Reason.UNREACHED,
+							bootAccess.accesses().get(0).reason());
+					}
+					if (Set.of("11ae76b83e3bd96e297993224eee5cdaf17fed2dfc9bb6a06fd96e1a67f541f7",
+						"863639f7e35e7d85d9d05e4fb3fd7814524cfc28071fc6458f740a6c4e93ad99",
+						"bcc9b2e07c2263c868029e9a244bd5595d0f6406eaaba268edb49404d7aee9d9").contains(hash)) {
+						assertFalse("Masked high-page port stopped boot traversal", flowFrontiers.entrySet().stream()
+							.anyMatch(e -> e.getKey().endsWith("::800a") &&
+								e.getValue().contains("UNKNOWN_FALLTHROUGH_MAPPING")));
+					}
+					Set<String> allowedErrors = new HashSet<>();
+					if (knownErrors.has(hash)) {
+						knownErrors.getAsJsonArray(hash).forEach(item -> allowedErrors.add(item.getAsString()));
+					}
+					for (String error : imageErrors) {
+						assertTrue("New disassembly error in " + rom + ": " + error, allowedErrors.contains(error));
+					}
+					String baseline = System.getenv("TI_Z80_ANALYSIS_BASELINE_DIR");
+					if (baseline != null) {
+						var previous = com.google.gson.JsonParser.parseString(
+							Files.readString(Path.of(baseline, hash + ".json"))).getAsJsonObject();
+						assertEquals("Wrong baseline model", modelName, previous.get("model").getAsString());
+						assertTrue("New analysis errors", program.getBookmarkManager()
+							.getBookmarkCount(BookmarkType.ERROR) <= previous.get("errors").getAsLong());
+						assertRootedCoverageRetained(previous.getAsJsonObject("accesses"),
+							new com.google.gson.Gson().toJsonTree(accessReport).getAsJsonObject());
 					}
 				}
 				finally {

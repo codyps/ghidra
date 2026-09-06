@@ -31,6 +31,65 @@ import ghidra.test.AbstractGhidraHeadedIntegrationTest;
 
 public class TiCalculatorLoaderTest extends AbstractGhidraHeadedIntegrationTest {
 	@Test
+	public void shiftedInputDiagnosticIsHashSpecificAndInstructive() {
+		String error = TiCalculatorLoader.knownInputError(
+			"3c3d3e51cff0ef5fc18ba7daa463d49f80d71714db98c18564f3a74211d34423");
+		assertTrue(error.contains("byte-shifted"));
+		assertTrue(error.contains("Back up the original"));
+		assertTrue(error.contains("remove the first byte"));
+		assertTrue(error.contains("FF"));
+		assertTrue(error.contains("dfb25d07efc7c8ba61b059b75f5e719c0ef54be1cdd6cbe596016cd1dd003486"));
+		assertNull(TiCalculatorLoader.knownInputError(
+			"dfb25d07efc7c8ba61b059b75f5e719c0ef54be1cdd6cbe596016cd1dd003486"));
+		assertNull(TiCalculatorLoader.knownInputError("0".repeat(64)));
+	}
+
+	@Test
+	public void rejectsConfiguredShiftedRomBeforeImport() throws Exception {
+		String configured = System.getenv("TI_Z80_SHIFTED_ROM_TEST");
+		org.junit.Assume.assumeTrue("Provide the original shifted dump to test rejection",
+			configured != null && !configured.isBlank());
+		byte[] image = java.nio.file.Files.readAllBytes(java.nio.file.Path.of(configured));
+		Exception failure = assertThrows(Exception.class, () -> {
+			try (var ignored = ProgramLoader.builder().source(image).name("shifted-ti86.bin")
+				.language("z80:LE:16:default").loaders(TiCalculatorLoader.class)
+				.addLoaderArg("-model", "TI-86").load()) {
+				fail("Byte-shifted image was imported");
+			}
+		});
+		String messages = "";
+		for (Throwable cause = failure; cause != null; cause = cause.getCause()) {
+			messages += cause.getMessage() + "\n";
+		}
+		assertTrue(messages, messages.contains("Known byte-shifted TI-86 v1.5 ROM dump"));
+		assertTrue(messages, messages.contains("remove the first byte"));
+	}
+
+	@Test
+	public void rawLengthMatchIsNotPreferredAndTrailerIsReported() throws Exception {
+		byte[] image = new byte[0x9000];
+		try (var provider = new ghidra.app.util.bin.ByteArrayProvider(image)) {
+			var specs = new TiCalculatorLoader().findSupportedLoadSpecs(provider);
+			assertEquals(1, specs.size());
+			assertFalse(specs.iterator().next().isPreferred());
+		}
+		try (LoadResults<Program> results = ProgramLoader.builder().source(image)
+				.name("ti81-with-opaque-tail.bin").language("z80:LE:16:default")
+				.loaders(TiCalculatorLoader.class).addLoaderArg("-model", "TI-81").load()) {
+			Program program = results.getPrimaryDomainObject(this);
+			try {
+				var info = program.getOptions(Program.PROGRAM_INFO);
+				assertEquals(0x8000, info.getLong("TI ROM mapped bytes", -1));
+				assertEquals(0x1000, info.getLong("TI ROM unmapped trailing bytes", -1));
+				assertEquals(64, info.getString("TI ROM input SHA-256", "").length());
+			}
+			finally {
+				program.release(this);
+			}
+		}
+	}
+
+	@Test
 	public void importsTi86ResetMapAndEveryCandidateBank() throws Exception {
 		byte[] rom = new byte[0x40000];
 		for (int page = 0; page < 16; page++) {
@@ -41,6 +100,7 @@ public class TiCalculatorLoaderTest extends AbstractGhidraHeadedIntegrationTest 
 		try (LoadResults<Program> results = ProgramLoader.builder()
 				.source(rom)
 				.name("synthetic-ti86.bin")
+				.language("z80:LE:16:default")
 				.loaders(TiCalculatorLoader.class)
 				.addLoaderArg("-model", "TI-86")
 				.load()) {
@@ -49,7 +109,21 @@ public class TiCalculatorLoaderTest extends AbstractGhidraHeadedIntegrationTest 
 				Memory memory = program.getMemory();
 				assertEquals("TI-86", program.getOptions(Program.PROGRAM_INFO)
 					.getString(TiCalculatorLoader.MODEL_PROPERTY, null));
-				assertEquals(52, memory.getBlocks().length);
+				assertEquals(60, memory.getBlocks().length);
+				assertEquals(MemoryBlockType.BYTE_MAPPED,
+					memory.getBlock("WIN1_RAM_00").getType());
+				assertEquals(MemoryBlockType.BYTE_MAPPED,
+					memory.getBlock("WIN2_RAM_00").getType());
+				int tx = program.startTransaction("Test physical RAM alias");
+				try {
+					memory.convertToInitialized(memory.getBlock("PHYSICAL_RAM_00"), (byte) 0);
+					memory.setByte(memory.getBlock("WIN1_RAM_00").getStart().add(0x10), (byte) 0x42);
+					assertEquals(0x42, memory.getByte(memory.getBlock("WIN2_RAM_00").getStart().add(0x10)));
+					assertEquals(0x42, memory.getByte(memory.getBlock("RESET_WIN3_RAM_00").getStart().add(0x10)));
+				}
+				finally {
+					program.endTransaction(tx, false);
+				}
 				assertEquals(0x8000, memory.getBlock("RESET_WIN2_ROM_00").getStart().getOffset());
 				assertTrue(program.getSymbolTable().isExternalEntryPoint(
 					program.getAddressFactory().getDefaultAddressSpace().getAddress(0)));
@@ -73,6 +147,7 @@ public class TiCalculatorLoaderTest extends AbstractGhidraHeadedIntegrationTest 
 		try (LoadResults<Program> results = ProgramLoader.builder()
 				.source(new byte[0x8000])
 				.name("synthetic-ti81.bin")
+				.language("z80:LE:16:default")
 				.loaders(TiCalculatorLoader.class)
 				.addLoaderArg("-model", "TI-81")
 				.load()) {
@@ -101,13 +176,14 @@ public class TiCalculatorLoaderTest extends AbstractGhidraHeadedIntegrationTest 
 		try (LoadResults<Program> results = ProgramLoader.builder()
 				.source(flash)
 				.name("synthetic-ti84pse.bin")
+				.language("z80:LE:16:default")
 				.loaders(TiCalculatorLoader.class)
 				.addLoaderArg("-model", "TI-84 Plus Silver Edition")
 				.load()) {
 			Program program = results.getPrimaryDomainObject(this);
 			try {
 				Memory memory = program.getMemory();
-				assertEquals(412, memory.getBlocks().length);
+				assertEquals(420, memory.getBlocks().length);
 				assertEquals(0x7e, Byte.toUnsignedInt(memory.getByte(
 					memory.getBlock("RESET_WIN1_ROM_7E").getStart())));
 				assertTrue(program.getSymbolTable().isExternalEntryPoint(
@@ -129,6 +205,7 @@ public class TiCalculatorLoaderTest extends AbstractGhidraHeadedIntegrationTest 
 		try (LoadResults<Program> results = ProgramLoader.builder()
 				.source(flash)
 				.name("synthetic-ti83p.bin")
+				.language("z80:LE:16:default")
 				.loaders(TiCalculatorLoader.class)
 				.addLoaderArg("-model", "TI-83 Plus")
 				.load()) {

@@ -26,6 +26,37 @@ import ghidra.app.util.bin.ByteArrayProvider;
 
 public class TiCalculatorModelTest {
 	@Test
+	public void highPageBitsAreMaskedOnlyOnLaterSupportedFlashChips() {
+		for (TiCalculatorModel model : List.of(TiCalculatorModel.TI84P,
+			TiCalculatorModel.TI83PSE, TiCalculatorModel.TI84PSE)) {
+			assertTrue(model.isMaskedHighPagePort(0x0e));
+			assertTrue(model.isMaskedHighPagePort(0x0f));
+			assertEquals(0, model.affectedWindows(0x0e).length);
+			assertEquals(0, model.affectedWindows(0x0f).length);
+		}
+		assertFalse(TiCalculatorModel.TI83P.isMaskedHighPagePort(0x0e));
+		assertArrayEquals(TiCalculatorModel.TI83P.affectedWindows(6),
+			TiCalculatorModel.TI83P.affectedWindows(0x0e));
+	}
+	@Test
+	public void discoveryAndValidationShareLengthBoundaries() throws Exception {
+		for (TiCalculatorModel model : TiCalculatorModel.values()) {
+			for (long length : new long[] { model.romSize(), model.romSize() + 0xbfff }) {
+				assertTrue(model.acceptsLength(length));
+				assertTrue(TiCalculatorModel.isSupportedLength(length));
+				TiCalculatorModel detected = TiCalculatorModel.detect(
+					new ByteArrayProvider(new byte[(int) length]));
+				assertTrue(detected == null || detected.acceptsLength(length));
+			}
+			assertFalse(model.acceptsLength(model.romSize() - 1));
+			assertFalse(model.acceptsLength(model.romSize() + 0xc000));
+		}
+		assertNull(TiCalculatorModel.detect(new ByteArrayProvider(new byte[0x110000])));
+		assertEquals(TiCalculatorModel.TI81,
+			TiCalculatorModel.detect(new ByteArrayProvider(new byte[0x9000])));
+	}
+
+	@Test
 	public void detectsTi81BySize() throws Exception {
 		assertEquals(TiCalculatorModel.TI81,
 			TiCalculatorModel.detect(new ByteArrayProvider(new byte[0x8000])));

@@ -24,3 +24,46 @@ eclipse.project.name = 'TI Calculator Plugin'
 dependencies {
 	api project(':Base')
 }
+
+// This extension's regression/corpus tasks must fail the build on test failure.
+tasks.withType(Test).configureEach {
+	ignoreFailures = false
+}
+
+// An explicitly requested corpus run must execute even when only its shard or
+// destination environment changed. Do not report Gradle's cached result as a
+// newly generated ROM audit.
+tasks.named('integrationTest') {
+	outputs.upToDateWhen {
+		!System.getenv('TI_Z80_FULL_ANALYSIS') && !System.getenv('TI_Z80_ROMS')
+	}
+}
+
+tasks.register('auditScriptTest', Exec) {
+	group = 'verification'
+	description = 'Test the maintained ROM-access audit classifier (requires Node.js).'
+	commandLine 'node', '--test', file('scripts/classify_rom_uncertainty.test.mjs')
+}
+
+// Run after a corpus integrationTest with TI_Z80_ANALYSIS_REPORT_DIR set. Keeping
+// this separate permits repeated audits without re-importing copyrighted ROMs.
+tasks.register('auditRomAccesses', Exec) {
+	group = 'verification'
+	description = 'Classify hash-matched local ROM analysis reports (requires Node.js).'
+	dependsOn 'auditScriptTest'
+	standardOutput = new ByteArrayOutputStream()
+	doFirst {
+		def reports = System.getenv('TI_Z80_ANALYSIS_REPORT_DIR')
+		def roms = System.getenv('TI_Z80_FULL_ANALYSIS')
+		if (!reports || !roms) {
+			throw new GradleException('Set TI_Z80_ANALYSIS_REPORT_DIR and TI_Z80_FULL_ANALYSIS')
+		}
+		commandLine 'node', file('scripts/classify_rom_uncertainty.mjs'), reports, roms,
+			file('src/main/java/com/codyps/ghidra/ticalc/TiCalculatorModel.java')
+	}
+	doLast {
+		def report = layout.buildDirectory.file('access-audit.json').get().asFile
+		report.parentFile.mkdirs()
+		report.setText(standardOutput.toString('UTF-8'), 'UTF-8')
+	}
+}

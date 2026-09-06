@@ -62,8 +62,8 @@
     originating in overlay code are normalized as well, including accesses to
     a different switchable window. A call that may change mapping invalidates
     the affected state unless its function is recognized as preserving or
-    restoring it. Restart and interrupt entry points use a symbolic entry
-    mapping because an interrupt preserves the runtime mapping. An unresolved
+    restoring it. Only the hardware interrupt entry at 0038 independently uses a
+    symbolic mapping; software RST targets inherit caller state. An unresolved
     banked flow therefore does not retain a misleading concrete reference into
     the reset-mapped page.</P>
 

@@ -31,9 +31,14 @@ public final class TiBankedMemoryAccessInfo implements Saveable, ExtensionPoint 
 	public enum Kind { READ, WRITE }
 	public enum Role { MEMORY, STACK, CONTROL_STACK }
 	public enum Resolution { UNIQUE, AMBIGUOUS, RELATIONAL, UNKNOWN }
+	public enum Coverage { ROOTED, UNREACHED }
+	public enum Precision { SINGLE, FINITE, RELATIVE, OPAQUE, UNKNOWN, NOT_EVALUATED }
+	/** Orthogonal confidence dimensions; RELATIONAL alone is not a completeness claim. */
+	public record Audit(Coverage coverage, Precision pointer, Precision mapper,
+			boolean runtimePlaceholder, boolean bankAndPointer) {}
 	public enum Reason {
 		NONE, UNKNOWN_POINTER, PARTIAL_POINTER, SYMBOLIC_POINTER, UNKNOWN_MAPPER, SYMBOLIC_MAPPER,
-		MULTIPLE_POINTERS, MULTIPLE_MAPPINGS
+		MULTIPLE_POINTERS, MULTIPLE_MAPPINGS, UNREACHED
 	}
 
 	/** One possible physical destination for a byte within an access. */
@@ -59,9 +64,47 @@ public final class TiBankedMemoryAccessInfo implements Saveable, ExtensionPoint 
 			Objects.requireNonNull(role);
 			Objects.requireNonNull(resolution);
 			Objects.requireNonNull(reason);
-			logicalAddresses = logicalAddresses.stream().map(value -> value & 0xffff).toList();
-			expressions = List.copyOf(expressions);
-			destinations = List.copyOf(destinations);
+			logicalAddresses = logicalAddresses.stream().map(value -> value & 0xffff)
+				.distinct().sorted().toList();
+			expressions = expressions.stream().distinct().sorted().toList();
+			destinations = destinations.stream().distinct().sorted(Comparator
+				.comparingInt(ByteDestination::byteOffset)
+				.thenComparingInt(ByteDestination::logicalAddress)
+				.thenComparing(ByteDestination::addressText)).toList();
+		}
+
+		public Audit audit() {
+			if (reason == Reason.UNREACHED) {
+				return new Audit(Coverage.UNREACHED, logicalAddresses.isEmpty() ? Precision.NOT_EVALUATED :
+					logicalAddresses.size() == 1 ? Precision.SINGLE : Precision.FINITE,
+					Precision.NOT_EVALUATED, false, false);
+			}
+			boolean runtime = expressions.stream().anyMatch(e -> e.contains("$runtime"));
+			boolean pointerExpression = expressions.stream().anyMatch(e -> e.startsWith("memory["));
+			boolean bankExpression = expressions.stream().anyMatch(e -> e.startsWith("bank["));
+			Precision pointer = runtime ? Precision.OPAQUE : pointerExpression ? Precision.RELATIVE :
+				reason == Reason.PARTIAL_POINTER || logicalAddresses.isEmpty() ? Precision.UNKNOWN :
+				logicalAddresses.size() == 1 ? Precision.SINGLE : Precision.FINITE;
+			Precision mapper;
+			if (bankExpression) {
+				mapper = expressions.stream().anyMatch(e -> e.startsWith("bank[") &&
+					e.contains("$dynamic")) ? Precision.OPAQUE : Precision.RELATIVE;
+			}
+			else if (reason == Reason.UNKNOWN_MAPPER || destinations.isEmpty()) {
+				mapper = Precision.UNKNOWN;
+			}
+			else {
+				// Count alternatives for the same logical byte, not different pointer inputs.
+				Map<String, Set<String>> candidates = new HashMap<>();
+				for (ByteDestination destination : destinations) {
+					candidates.computeIfAbsent(destination.byteOffset() + ":" +
+						destination.logicalAddress(), k -> new HashSet<>()).add(destination.addressText());
+				}
+				mapper = candidates.values().stream().anyMatch(s -> s.size() > 1) ?
+					Precision.FINITE : Precision.SINGLE;
+			}
+			return new Audit(Coverage.ROOTED, pointer, mapper, runtime,
+				pointerExpression && bankExpression);
 		}
 
 		/** Compatibility constructor for callers without relational destinations. */
@@ -129,7 +172,7 @@ public final class TiBankedMemoryAccessInfo implements Saveable, ExtensionPoint 
 	private static String encodeMapperState(Map<Integer, Set<String>> state) {
 		return state.entrySet().stream().sorted(Map.Entry.comparingByKey())
 				.map(entry -> entry.getKey() + "=" +
-					(entry.getValue().isEmpty() ? "?" : String.join(",", entry.getValue())))
+					(entry.getValue().isEmpty() ? "?" : String.join(",", new TreeSet<>(entry.getValue()))))
 				.collect(java.util.stream.Collectors.joining(";"));
 	}
 

@@ -26,8 +26,24 @@ import ghidra.util.exception.DuplicateNameException;
 /** Public query API for persisted TI bank-qualified p-code memory accesses. */
 public final class TiBankedMemoryAnalysis {
 	public static final String PROPERTY_MAP_NAME = "TI Banked Memory Accesses";
+	public static final String FLOW_FRONTIERS = "TI Analysis Flow Frontiers";
+	static final String COMPUTED_FLOWS = "TI Owned Computed Flows";
+	static final String TAIL_DISPATCH_CALLS = "TI Owned Tail Dispatch Calls";
 
 	private TiBankedMemoryAnalysis() {
+	}
+
+	static StringPropertyMap stringMap(Program program, String name) {
+		StringPropertyMap existing = program.getUsrPropertyManager().getStringPropertyMap(name);
+		if (existing != null) {
+			return existing;
+		}
+		try {
+			return program.getUsrPropertyManager().createStringPropertyMap(name);
+		}
+		catch (DuplicateNameException e) {
+			throw new IllegalStateException(e);
+		}
 	}
 
 	public static Optional<TiBankedMemoryAccessInfo> getAccessInfo(Program program,

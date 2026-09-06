@@ -40,6 +40,31 @@ public class TiCalculatorLoader extends AbstractProgramWrapperLoader {
 	private static final String LANGUAGE_ID = "z80:LE:16:default";
 	private static final String COMPILER_ID = "default";
 
+	static String knownInputError(String sha256) {
+		if (!"3c3d3e51cff0ef5fc18ba7daa463d49f80d71714db98c18564f3a74211d34423".equals(sha256)) return null;
+		return "Known byte-shifted TI-86 v1.5 ROM dump (SHA-256 " + sha256 + "). " +
+			"Do not analyze this image: an extra leading 00 shifts the code and restart vectors. " +
+			"Back up the original, remove the first byte, and append one FF erased-padding byte " +
+			"to retain 262144 bytes. The corrected SHA-256 must be " +
+			"dfb25d07efc7c8ba61b059b75f5e719c0ef54be1cdd6cbe596016cd1dd003486. " +
+			"This repair applies only to this exact input hash; the loader does not modify files.";
+	}
+
+	private static String inputSha256(ByteProvider provider, ghidra.util.task.TaskMonitor monitor)
+			throws IOException, CancelledException {
+		try {
+			var digest = java.security.MessageDigest.getInstance("SHA-256");
+			for (long offset = 0; offset < provider.length(); offset += 65536) {
+				monitor.checkCancelled();
+				digest.update(provider.readBytes(offset, Math.min(65536, provider.length() - offset)));
+			}
+			return HexFormat.of().formatHex(digest.digest());
+		}
+		catch (java.security.NoSuchAlgorithmException e) {
+			throw new IOException("SHA-256 unavailable", e);
+		}
+	}
+
 	@Override
 	public String getName() {
 		return LOADER_NAME;
@@ -57,7 +82,9 @@ public class TiCalculatorLoader extends AbstractProgramWrapperLoader {
 		}
 		LanguageCompilerSpecPair pair =
 			new LanguageCompilerSpecPair(LANGUAGE_ID, COMPILER_ID);
-		return List.of(new LoadSpec(this, 0, pair, true));
+		// Raw dumps have no reliable container signature. Size/string heuristics are
+		// suggestions, not sufficient evidence to take precedence over other loaders.
+		return List.of(new LoadSpec(this, 0, pair, false));
 	}
 
 	@Override
@@ -94,9 +121,14 @@ public class TiCalculatorLoader extends AbstractProgramWrapperLoader {
 				return "%s expects a 0x%x-byte ROM; input length is 0x%x".formatted(
 					model.displayName(), model.romSize(), provider.length());
 			}
+			String inputError = knownInputError(inputSha256(provider, ghidra.util.task.TaskMonitor.DUMMY));
+			if (inputError != null) return inputError;
 		}
 		catch (IllegalArgumentException e) {
 			return e.getMessage();
+		}
+		catch (IOException | CancelledException e) {
+			return "Unable to validate TI ROM input: " + e.getMessage();
 		}
 		return null;
 	}
@@ -108,6 +140,9 @@ public class TiCalculatorLoader extends AbstractProgramWrapperLoader {
 		if (!model.acceptsLength(settings.provider().length())) {
 			throw new IOException("ROM size does not match " + model.displayName());
 		}
+		String inputHash = inputSha256(settings.provider(), settings.monitor());
+		String inputError = knownInputError(inputHash);
+		if (inputError != null) throw new IOException(inputError);
 
 		settings.monitor().initialize(
 			(model.romPages() + model.ramPages()) * model.switchableWindows().length,
@@ -143,6 +178,20 @@ public class TiCalculatorLoader extends AbstractProgramWrapperLoader {
 		}
 
 		program.getOptions(Program.PROGRAM_INFO).setString(MODEL_PROPERTY, model.displayName());
+		long trailing = settings.provider().length() - model.romSize();
+		var info = program.getOptions(Program.PROGRAM_INFO);
+		info.setLong("TI ROM mapped bytes", model.romSize());
+		info.setLong("TI ROM unmapped trailing bytes", trailing);
+		info.setString("TI ROM format", "Raw ROM; optional opaque trailer smaller than 0xC000");
+		TiCalculatorModel detected = TiCalculatorModel.detect(settings.provider());
+		info.setString("TI ROM detection", detected == null ? "Ambiguous; model selected explicitly" :
+			"Size/string heuristic: " + detected.displayName() + "; selected: " + model.displayName());
+		info.setString("TI ROM input SHA-256", inputHash);
+		settings.log().appendMsg("TI ROM model selection is heuristic: " + info.getString("TI ROM detection", ""));
+		if (trailing != 0) {
+			settings.log().appendMsg("WARNING: mapped " + model.romSize() + " ROM bytes; " +
+				trailing + " trailing bytes retained in FileBytes but not interpreted as RAM or snapshot state.");
+		}
 		program.getOptions(Program.PROGRAM_INFO).setBoolean(BANKED_MEMORY_PROPERTY,
 			model.switchableWindows().length != 0);
 		createIoPortLabels(program, model);
@@ -213,8 +262,7 @@ public class TiCalculatorLoader extends AbstractProgramWrapperLoader {
 		MemoryBlock block;
 		try {
 			if (page.ram()) {
-				block = program.getMemory().createUninitializedBlock(name, start,
-					TiCalculatorModel.PAGE_SIZE, false);
+				block = createRamView(program, name, start, page.number(), false);
 			}
 			else {
 				block = program.getMemory().createInitializedBlock(name, start, fileBytes,
@@ -238,8 +286,7 @@ public class TiCalculatorLoader extends AbstractProgramWrapperLoader {
 		MemoryBlock block;
 		try {
 			if (page.ram()) {
-				block = program.getMemory().createUninitializedBlock(name, start,
-					TiCalculatorModel.PAGE_SIZE, true);
+				block = createRamView(program, name, start, page.number(), true);
 			}
 			else {
 				block = program.getMemory().createInitializedBlock(name, start, fileBytes,
@@ -258,6 +305,23 @@ public class TiCalculatorLoader extends AbstractProgramWrapperLoader {
 		return "WIN%d_%s_%02X".formatted(window, page.typeName(), page.number());
 	}
 
+	private static MemoryBlock createRamView(Program program, String name, Address start,
+			int page, boolean overlay) throws Exception {
+		String physicalName = "PHYSICAL_RAM_%02X".formatted(page);
+		MemoryBlock backing = program.getMemory().getBlock(physicalName);
+		if (backing == null) {
+			backing = program.getMemory().createUninitializedBlock(physicalName,
+				program.getAddressFactory().getDefaultAddressSpace().getAddress(0),
+				TiCalculatorModel.PAGE_SIZE, true);
+			backing.setRead(true);
+			backing.setWrite(true);
+			backing.setExecute(false);
+			backing.setComment("Canonical physical RAM storage; CPU windows are byte-mapped views");
+		}
+		return program.getMemory().createByteMappedBlock(name, start, backing.getStart(),
+			TiCalculatorModel.PAGE_SIZE, overlay);
+	}
+
 	private static void setAttributes(MemoryBlock block, String comment, boolean ram) {
 		block.setComment(comment);
 		block.setSourceName(LOADER_NAME);
@@ -274,6 +338,10 @@ public class TiCalculatorLoader extends AbstractProgramWrapperLoader {
 		try {
 			switch (model) {
 				case TI82, TI83 -> {
+					if (model == TiCalculatorModel.TI83) {
+						program.getSymbolTable().createLabel(io.getAddress(0), "BANK_ROM_HIGH", null,
+							ghidra.program.model.symbol.SourceType.IMPORTED);
+					}
 					program.getSymbolTable().createLabel(io.getAddress(2), "BANK_SELECT", null,
 						ghidra.program.model.symbol.SourceType.IMPORTED);
 					program.getSymbolTable().createLabel(io.getAddress(4), "BANK_MODE", null,
@@ -288,8 +356,10 @@ public class TiCalculatorLoader extends AbstractProgramWrapperLoader {
 				case TI83P, TI84P, TI83PSE, TI84PSE -> {
 					program.getSymbolTable().createLabel(io.getAddress(4), "BANK_MODE", null,
 						ghidra.program.model.symbol.SourceType.IMPORTED);
-					program.getSymbolTable().createLabel(io.getAddress(5), "BANK_RAM_WINDOW_3", null,
-						ghidra.program.model.symbol.SourceType.IMPORTED);
+					if (model.isBankControlPort(5)) {
+						program.getSymbolTable().createLabel(io.getAddress(5), "BANK_RAM_WINDOW_3", null,
+							ghidra.program.model.symbol.SourceType.IMPORTED);
+					}
 					program.getSymbolTable().createLabel(io.getAddress(6), "BANK_PAGE_A", null,
 						ghidra.program.model.symbol.SourceType.IMPORTED);
 					program.getSymbolTable().createLabel(io.getAddress(7), "BANK_PAGE_B", null,

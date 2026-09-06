@@ -43,9 +43,13 @@ import ghidra.util.task.TaskMonitor;
 final class TiPcodeAbstractInterpreter {
 	private static final int MAX_ATOMS = 32;
 	private static final int MAX_STEPS = 2_000_000;
+	private static final int MAX_FORWARDED_CELLS = 256;
 
 	/** A mapper-qualified abstract memory cell and, when immutable, its concrete contents. */
-	record MemoryCell(String key, byte[] concrete) {
+	record MemoryCell(String key, byte[] concrete, boolean writable) {
+		MemoryCell(String key, byte[] concrete) {
+			this(key, concrete, concrete == null);
+		}
 		MemoryCell {
 			Objects.requireNonNull(key);
 			concrete = concrete == null ? null : concrete.clone();
@@ -56,6 +60,24 @@ final class TiPcodeAbstractInterpreter {
 	interface MemoryResolver {
 		List<MemoryCell> resolve(Address instruction, int logicalAddress, int size);
 	}
+
+	/** Immutable mapper facts carried with a machine state, not a listing-wide union. */
+	interface ExecutionMapping {
+		ExecutionMapping merge(ExecutionMapping other);
+		ExecutionMapping atFetch(Address address);
+		ExecutionMapping write(Set<Integer> ports, Set<Integer> values, boolean unknownPort,
+			boolean unknownValue);
+		List<Address> targets(Address logical);
+		List<MemoryCell> memory(int logical, int size);
+	}
+
+	record SyntheticFlow(Address source, Address target, ExecutionMapping mapping, boolean publishJump) {}
+	private final Set<SyntheticFlow> syntheticFlows = new HashSet<>();
+	private java.util.function.Function<Address, ExecutionMapping> mappingSeeds;
+	void setMappingSeeds(java.util.function.Function<Address, ExecutionMapping> seeds) {
+		mappingSeeds = seeds;
+	}
+	Set<SyntheticFlow> syntheticFlows() { return Set.copyOf(syntheticFlows); }
 
 	/** Constants and entry-relative affine expressions are the useful address atoms on Z80. */
 	private sealed interface Atom permits ConstantAtom, AffineAtom {
@@ -245,14 +267,48 @@ final class TiPcodeAbstractInterpreter {
 		}
 	}
 
-	private record MemoryKey(String name, int size) {}
+	private record MemoryKey(String name, int size) {
+		boolean overlaps(MemoryKey other) {
+			if (name.startsWith("io:") != other.name.startsWith("io:")) {
+				return false;
+			}
+			if (name.equals("unknown") || other.name.equals("unknown")) {
+				return true;
+			}
+			if (name.startsWith("scoped:") || other.name.startsWith("scoped:")) {
+				String first = name.split(",")[0];
+				String second = other.name.split(",")[0];
+				if (!first.substring(0, first.lastIndexOf(':')).equals(
+					second.substring(0, second.lastIndexOf(':')))) {
+					return true; // Unknown banks may alias any other window or concrete RAM.
+				}
+			}
+			if (name.startsWith("affine:") || other.name.startsWith("affine:")) {
+				String first = name.split(",")[0];
+				String second = other.name.split(",")[0];
+				// Distinct live-in pointers are not disjoint allocations.
+				if (!first.substring(0, first.lastIndexOf(':')).equals(
+					second.substring(0, second.lastIndexOf(':')))) {
+					return true;
+				}
+			}
+			return !Collections.disjoint(Arrays.asList(name.split(",")),
+				Arrays.asList(other.name.split(",")));
+		}
+	}
 
 	private record AccessKey(Address instruction, int pcodeIndex) {}
+	private record Context(String root, String call) {}
+	private record StateKey(Address address, Context context) {}
+	private record Continuation(Context caller, Address address) {}
 
 	private final class AbstractState implements PcodeExecutorState<Value> {
 		private final Map<StorageKey, Value> storage;
-		private final Map<MemoryKey, Value> memory;
+		private Map<MemoryKey, Value> memory;
+		private boolean sharedMemory;
 		private Address instruction;
+		private ExecutionMapping mapping;
+		private Boolean takesConditionalFlow;
 
 		AbstractState() {
 			storage = new HashMap<>();
@@ -265,13 +321,29 @@ final class TiPcodeAbstractInterpreter {
 		}
 
 		AbstractState copy() {
-			AbstractState copy = new AbstractState(new HashMap<>(storage), new HashMap<>(memory));
+			AbstractState copy = new AbstractState(new HashMap<>(storage), memory);
+			sharedMemory = true;
+			copy.sharedMemory = true;
 			copy.instruction = instruction;
+			copy.mapping = mapping;
 			return copy;
+		}
+
+		private void writableMemory() {
+			if (sharedMemory) {
+				memory = new HashMap<>(memory);
+				sharedMemory = false;
+			}
+		}
+
+		void clearMemory() {
+			memory = new HashMap<>();
+			sharedMemory = false;
 		}
 
 		void beginInstruction(Address address) {
 			instruction = address;
+			takesConditionalFlow = null;
 			clearUnique();
 		}
 
@@ -283,13 +355,24 @@ final class TiPcodeAbstractInterpreter {
 		}
 
 		void discardNonAffineMemory() {
+			if (memory.keySet().stream().allMatch(key -> key.name().startsWith("affine:"))) return;
+			writableMemory();
 			memory.keySet().removeIf(key -> !key.name().startsWith("affine:"));
+		}
+
+		void discardScopedMemory() {
+			if (memory.keySet().stream().noneMatch(key -> key.name().startsWith("scoped:"))) return;
+			writableMemory();
+			memory.keySet().removeIf(key -> key.name().startsWith("scoped:"));
 		}
 
 		AbstractState merge(AbstractState other) {
 			Map<StorageKey, Value> mergedStorage = mergeMaps(storage, other.storage);
+			mergedStorage.values().removeIf(value -> value.hasUnknown() && value.atoms().isEmpty());
 			Map<MemoryKey, Value> mergedMemory = mergeMemory(memory, other.memory);
-			return new AbstractState(mergedStorage, mergedMemory);
+			AbstractState result = new AbstractState(mergedStorage, mergedMemory);
+			result.mapping = mapping == null || other.mapping == null ? null : mapping.merge(other.mapping);
+			return result;
 		}
 
 		private <K> Map<K, Value> mergeMaps(Map<K, Value> left, Map<K, Value> right) {
@@ -305,23 +388,25 @@ final class TiPcodeAbstractInterpreter {
 
 		private Map<MemoryKey, Value> mergeMemory(Map<MemoryKey, Value> left,
 				Map<MemoryKey, Value> right) {
-			Map<MemoryKey, Value> result = mergeMaps(left, right);
-			for (Entry<MemoryKey, Value> entry : left.entrySet()) {
-				if (entry.getKey().name().startsWith("affine:")) {
-					result.putIfAbsent(entry.getKey(), entry.getValue());
-				}
-			}
-			for (Entry<MemoryKey, Value> entry : right.entrySet()) {
-				if (entry.getKey().name().startsWith("affine:")) {
-					result.putIfAbsent(entry.getKey(), entry.getValue());
-				}
-			}
-			return result;
+			// Absence on either path means unknown, including entry-relative stack cells.
+			return mergeMaps(left, right);
 		}
 
 		@Override
 		public Language getLanguage() {
 			return language;
+		}
+
+		@Override
+		public void checkRange(AddressSpace space, long offset, int size) {
+			// Z80 data words wrap at FFFF. memoryKeys/resolver qualify each wrapped
+			// byte independently; Ghidra's generic contiguous-range check must not
+			// reject the direct-memory COPY form before it reaches that resolver.
+			if (space.equals(defaultSpace) && offset >= 0 && offset <= 0xffff &&
+				size > 0 && size <= 0x10000) {
+				return;
+			}
+			PcodeExecutorState.super.checkRange(space, offset, size);
 		}
 
 		@Override
@@ -345,7 +430,21 @@ final class TiPcodeAbstractInterpreter {
 				}
 				StorageKey key = new StorageKey(space.getSpaceID(), offset.onlyConstant(), size);
 				storage.keySet().removeIf(key::overlaps);
+				// Missing register/unique storage already reads as top. Avoid retaining
+				// thousands of identical unknown cells in instruction snapshots. Memory
+				// cells are different: an explicit unknown store must mask backing bytes.
+				if (value.hasUnknown() && value.atoms().isEmpty()) return;
 				storage.put(key, value.resize(size));
+				if (space.isRegisterSpace() && size > 1 && size <= 8) {
+					// Keep unaffected byte lanes when a later instruction writes only D,
+					// E, etc. Preserve the exact wide value too (notably affine SP/IY).
+					for (int i = 0; i < size; i++) {
+						Value lane = value.resize(size).extract(i, 1, language.isBigEndian());
+						if (!lane.hasUnknown() || !lane.atoms().isEmpty()) {
+							storage.put(new StorageKey(space.getSpaceID(), key.offset() + i, 1), lane);
+						}
+					}
+				}
 				return;
 			}
 			storeMemory(space, offset, size, value.resize(size));
@@ -392,22 +491,76 @@ final class TiPcodeAbstractInterpreter {
 				return entry.getValue().extract((int) (numericOffset - key.offset()), size,
 					language.isBigEndian());
 			}
+			if (size > 1 && size <= 8) {
+				Set<Long> values = Set.of(0L);
+				for (int i = 0; i < size; i++) {
+					Value part = readStorage(space, Value.constant(numericOffset + i, offset.size()), 1);
+					if (part.hasUnknown() || part.atoms().isEmpty() ||
+						part.atoms().stream().anyMatch(a -> !(a instanceof ConstantAtom))) return Value.unknown(size);
+					Set<Long> next = new HashSet<>();
+					int shift = (language.isBigEndian() ? size - 1 - i : i) * 8;
+					for (long prefix : values) {
+						for (int b : part.constants16()) {
+							next.add(prefix | ((long) b << shift));
+							if (next.size() > MAX_ATOMS) return Value.unknown(size);
+						}
+					}
+					values = next;
+				}
+				return new Value(values.stream().map(ConstantAtom::new).toList(), false, size);
+			}
 			return Value.unknown(size);
 		}
 
 		private void storeMemory(AddressSpace space, Value offset, int size, Value value) {
-			List<MemoryKey> keys = memoryKeys(space, offset, size);
-			if (!offset.hasUnknown() && (keys.size() == 1 || offset.isOnlyAffine())) {
-				for (MemoryKey key : keys) {
-					memory.put(key, value);
+			if ("io".equals(space.getName())) {
+				discardScopedMemory();
+				if (mapping != null) {
+					mapping = mapping.write(offset.constants16(), value.constants16(),
+						offset.hasUnknown(), value.hasUnknown());
 				}
+			}
+			List<MemoryKey> keys = memoryKeys(space, offset, size);
+			if (offset.hasUnknown() || keys.isEmpty() ||
+				keys.stream().anyMatch(key -> key.name().equals("unknown"))) {
+				// A missing destination is not evidence that a store has no effect.
+				clearMemory();
 				return;
 			}
+			Map<MemoryKey, Value> writes = new HashMap<>();
 			for (MemoryKey key : keys) {
-				Value previous = memory.get(key);
-				if (previous != null) {
-					memory.put(key, previous.merge(value));
+				if (nonWritableMemory.contains(key)) {
+					// A word containing even one ROM byte cannot be forwarded as wholly
+					// written. Overlapping old cells are still invalidated below.
+					continue;
 				}
+				writes.merge(key, value, Value::merge);
+				String[] bytes = key.name().split(",");
+				if (bytes.length == size && size > 1) {
+					for (int i = 0; i < size; i++) {
+						writes.merge(new MemoryKey(bytes[i], 1),
+							value.extract(i, 1, language.isBigEndian()), Value::merge);
+					}
+				}
+			}
+			writableMemory();
+			memory.keySet().removeIf(previous -> !writes.containsKey(previous) &&
+				keys.stream().anyMatch(key -> key.overlaps(previous)));
+			for (Entry<MemoryKey, Value> write : writes.entrySet()) {
+				if (keys.size() == 1) {
+					memory.put(write.getKey(), write.getValue());
+				}
+				else if (memory.containsKey(write.getKey())) {
+					// A may-store cannot establish a new value at every candidate destination.
+					memory.merge(write.getKey(), write.getValue(), Value::merge);
+				}
+			}
+			if (memory.size() > MAX_FORWARDED_CELLS) {
+				// Initializers and stack-changing loops must not grow every persistent
+				// state without bound. Forget RAM first, preserving short control stacks.
+				discardNonAffineMemory();
+				if (memory.size() > MAX_FORWARDED_CELLS) clearMemory();
+				losses.merge("forwardedMemoryWidenings", 1L, Long::sum);
 			}
 		}
 
@@ -417,6 +570,9 @@ final class TiPcodeAbstractInterpreter {
 			boolean unknown = offset.hasUnknown() || keys.isEmpty();
 			for (MemoryKey key : keys) {
 				Value value = memory.get(key);
+				if (value == null && size > 1) {
+					value = assembledMemoryValue(key, size);
+				}
 				if (value == null) {
 					value = concreteMemoryValue(key, size);
 				}
@@ -432,7 +588,36 @@ final class TiPcodeAbstractInterpreter {
 			return new Value(result.atoms(), result.hasUnknown() || unknown, size);
 		}
 
+		private Value assembledMemoryValue(MemoryKey key, int size) {
+			String[] bytes = key.name().split(",");
+			if (bytes.length != size || size > 8) {
+				return null;
+			}
+			Set<Long> values = Set.of(0L);
+			for (int i = 0; i < size; i++) {
+				Value part = memory.get(new MemoryKey(bytes[i], 1));
+				if (part == null || part.hasUnknown() || part.atoms().isEmpty() ||
+					part.atoms().stream().anyMatch(a -> !(a instanceof ConstantAtom))) {
+					return null;
+				}
+				Set<Long> next = new HashSet<>();
+				int shift = (language.isBigEndian() ? size - 1 - i : i) * 8;
+				for (long prefix : values) {
+					for (int b : part.constants16()) {
+						next.add(prefix | ((long) b << shift));
+						if (next.size() > MAX_ATOMS) {
+							return Value.unknown(size);
+						}
+					}
+				}
+				values = next;
+			}
+			return new Value(values.stream().map(ConstantAtom::new).toList(), false, size);
+		}
+
 		private Value concreteMemoryValue(MemoryKey key, int size) {
+			// Only immutable cells enter this cache; CPU stores cannot replace them.
+			// Unknown RAM reads must remain O(1), not scan every tracked stack slot.
 			byte[] bytes = concreteMemory.get(key);
 			return bytes == null ? null : Value.constant(
 				Utils.bytesToLong(bytes, size, language.isBigEndian()), size);
@@ -442,19 +627,35 @@ final class TiPcodeAbstractInterpreter {
 			LinkedHashSet<MemoryKey> result = new LinkedHashSet<>();
 			for (Atom atom : offset.atoms()) {
 				if (atom instanceof AffineAtom affine) {
-					result.add(new MemoryKey("affine:%s:%s".formatted(space.getName(), affine.describe()),
-						size));
+					List<String> bytes = new ArrayList<>();
+					for (int i = 0; i < size; i++) {
+						bytes.add("affine:%s:%s:%04X".formatted(space.getName(), affine.base(),
+							(affine.delta() + i) & 0xffff));
+					}
+					result.add(new MemoryKey(String.join(",", bytes), size));
 					continue;
 				}
 				long numeric = ((ConstantAtom) atom).value();
 				if (!space.equals(defaultSpace)) {
-					result.add(new MemoryKey("%s:%X".formatted(space.getName(), numeric), size));
+					List<String> bytes = new ArrayList<>();
+					for (int i = 0; i < size; i++) {
+						bytes.add("%s:%X".formatted(space.getName(), numeric + i));
+					}
+					result.add(new MemoryKey(String.join(",", bytes), size));
 					continue;
 				}
-				for (MemoryCell cell : memoryResolver.resolve(instruction, (int) numeric & 0xffff,
-					size)) {
+				List<MemoryCell> cells = mapping == null ?
+					memoryResolver.resolve(instruction, (int) numeric & 0xffff, size) :
+					mapping.memory((int) numeric & 0xffff, size);
+				if (cells.isEmpty()) {
+					result.add(new MemoryKey("unknown", size));
+				}
+				for (MemoryCell cell : cells) {
 					MemoryKey key = new MemoryKey(cell.key(), size);
 					result.add(key);
+					if (!cell.writable()) {
+						nonWritableMemory.add(key);
+					}
 					if (cell.concrete() != null) {
 						concreteMemory.put(key, cell.concrete());
 					}
@@ -488,7 +689,7 @@ final class TiPcodeAbstractInterpreter {
 		@Override
 		public void clear() {
 			storage.clear();
-			memory.clear();
+			clearMemory();
 		}
 
 		@Override
@@ -499,12 +700,13 @@ final class TiPcodeAbstractInterpreter {
 		@Override
 		public boolean equals(Object obj) {
 			return obj instanceof TiPcodeAbstractInterpreter.AbstractState other &&
-				storage.equals(other.storage) && memory.equals(other.memory);
+				storage.equals(other.storage) && memory.equals(other.memory) &&
+				Objects.equals(mapping, other.mapping);
 		}
 
 		@Override
 		public int hashCode() {
-			return Objects.hash(storage, memory);
+			return Objects.hash(storage, memory, mapping);
 		}
 	}
 
@@ -670,16 +872,51 @@ final class TiPcodeAbstractInterpreter {
 	private final MemoryResolver memoryResolver;
 	private final TaskMonitor monitor;
 	private final Arithmetic arithmetic = new Arithmetic();
-	private final Map<Address, AbstractState> states = new HashMap<>();
+	private final Map<StateKey, AbstractState> states = new HashMap<>();
+	private final Map<Context, Set<Continuation>> continuations = new HashMap<>();
+	private final Map<Context, Map<Address, AbstractState>> returnSummaries = new HashMap<>();
+	private final Map<String, Set<String>> entryContexts = new HashMap<>();
+	private final Map<Address, Value> computedTargets = new HashMap<>();
+	private Context currentContext;
+	// A verified, immutable seven-byte boot copy followed immediately by its jump.
+	record CopiedBootTransfer(int source, int destination, int port, int value, int target) {}
+	private Map<Address, CopiedBootTransfer> copiedBootTransfers = Map.of();
+
+	void setCopiedBootTransfers(Map<Address, CopiedBootTransfer> transfers) {
+		copiedBootTransfers = Map.copyOf(transfers);
+	}
+	private long contextMerges;
+	private final Map<String, Long> losses = new TreeMap<>();
+	private final Set<Address> unknownReturns = new TreeSet<>();
 	private final Map<AccessKey, Value> pointers = new HashMap<>();
 	private final Map<AccessKey, Value> functionPointers = new HashMap<>();
 	private final Map<Address, Value> ioPorts = new HashMap<>();
 	private final Map<Address, Value> ioValues = new HashMap<>();
 	private final Map<MemoryKey, byte[]> concreteMemory = new HashMap<>();
-	private final ArrayDeque<Address> work = new ArrayDeque<>();
-	private final Set<Address> queued = new HashSet<>();
+	private final Set<MemoryKey> nonWritableMemory = new HashSet<>();
+	private final ArrayDeque<StateKey> work = new ArrayDeque<>();
+	private final Set<StateKey> queued = new HashSet<>();
 	private boolean truncated;
 	private Set<Address> reachable = Set.of();
+	private java.util.function.BiFunction<Address, Address, List<Address>> flowResolver =
+		(source, target) -> List.of(target);
+
+	void setFlowResolver(java.util.function.BiFunction<Address, Address, List<Address>> resolver) {
+		flowResolver = Objects.requireNonNull(resolver);
+	}
+
+	static boolean isCpuReturn(Instruction instruction) {
+		if (!instruction.getPrototype().getFlowType(instruction.getInstructionContext()).isTerminal()) return false;
+		return Arrays.stream(instruction.getPcode()).anyMatch(op -> op.getOpcode() == PcodeOp.RETURN);
+	}
+
+	static boolean isCpuCall(Instruction instruction) {
+		// Ghidra may classify a tail JP or stack-built RET as a call/thunk. Only
+		// the original CPU p-code determines whether a new call frame is created.
+		if (!instruction.getPrototype().getFlowType(instruction.getInstructionContext()).isCall()) return false;
+		return Arrays.stream(instruction.getPcode()).anyMatch(op ->
+			op.getOpcode() == PcodeOp.CALL || op.getOpcode() == PcodeOp.CALLIND);
+	}
 
 	TiPcodeAbstractInterpreter(Program program, MemoryResolver memoryResolver, TaskMonitor monitor) {
 		this.program = program;
@@ -692,26 +929,31 @@ final class TiPcodeAbstractInterpreter {
 
 	void analyze(Set<Address> reachableAddresses, Collection<Address> roots,
 			boolean tiOsIyConvention, int tiOsIyBase) throws ghidra.util.exception.CancelledException {
-		reachable = Set.copyOf(reachableAddresses);
+		// Set.copyOf uses a linear-probing table without HashMap's hash spreading.
+		// Dense overlay addresses cluster badly there (space bits occupy the high
+		// half of Address.hashCode), making large ROM snapshots effectively quadratic.
+		reachable = Collections.unmodifiableSet(new HashSet<>(reachableAddresses));
 		int rootIndex = 0;
 		for (Address root : roots) {
 			if (!reachable.contains(root) || listing.getInstructionAt(root) == null) {
 				continue;
 			}
 			AbstractState seed = entryState(root, rootIndex++, tiOsIyConvention, tiOsIyBase);
-			merge(root, seed);
+			merge(root, seed, new Context(root.toString(), "root"));
 		}
 
 		int steps = 0;
 		while (!work.isEmpty() && steps++ < MAX_STEPS) {
 			monitor.checkCancelled();
-			Address address = work.removeFirst();
-			queued.remove(address);
+			StateKey key = work.removeFirst();
+			queued.remove(key);
+			Address address = key.address();
+			currentContext = key.context();
 			Instruction instruction = listing.getInstructionAt(address);
 			if (instruction == null) {
 				continue;
 			}
-			AbstractState before = states.get(address);
+			AbstractState before = states.get(key);
 			AbstractState after = execute(instruction, before);
 			propagateSuccessors(instruction, before, after);
 		}
@@ -722,9 +964,35 @@ final class TiPcodeAbstractInterpreter {
 		return truncated;
 	}
 
+	Map<Address, Set<Integer>> computedTargets() {
+		Map<Address, Set<Integer>> result = new TreeMap<>();
+		computedTargets.forEach((address, value) -> result.put(address, value.constants16()));
+		return result;
+	}
+
+	Map<Address, Set<String>> flowFrontiers() {
+		Map<Address, Set<String>> result = new TreeMap<>();
+		unknownReturns.forEach(address -> result.put(address, Set.of("UNKNOWN_RETURN_ADDRESS")));
+		computedTargets.forEach((address, value) -> {
+			if (value.hasUnknown() || value.constants16().isEmpty()) {
+				result.put(address, Set.of("UNKNOWN_COMPUTED_TARGET"));
+			}
+		});
+		return result;
+	}
+
+	Map<String, Long> diagnostics() {
+		Map<String, Long> result = new TreeMap<>(Map.of("contextStates", (long) states.size(), "contextMerges", contextMerges,
+			"returnSummaryContexts", (long) returnSummaries.size(),
+			"computedSites", (long) computedTargets.size(), "truncated", truncated ? 1L : 0L));
+		result.putAll(losses);
+		return result;
+	}
+
 	private AbstractState entryState(Address root, int rootIndex, boolean tiOsIyConvention,
 			int tiOsIyBase) {
 		AbstractState state = new AbstractState();
+		if (mappingSeeds != null) state.mapping = mappingSeeds.apply(root);
 		String prefix = "$entry%02d@%s".formatted(rootIndex, root);
 		for (String name : List.of("BC", "DE", "HL", "IX", "IY", "SP")) {
 			Register register = program.getRegister(name);
@@ -813,7 +1081,7 @@ final class TiPcodeAbstractInterpreter {
 		FlowType flowType = instruction.getFlowType();
 		Address fallThrough = instruction.getFallThrough();
 		String mnemonic = instruction.getMnemonicString().toUpperCase(Locale.ROOT);
-		if (flowType.isCall()) {
+		if (isCpuCall(instruction)) {
 			if (fallThrough != null) {
 				AbstractState returned = localCallReturnState(before, preserveIy);
 				mergeFunctionState(fallThrough, returned, body, localStates, localWork, localQueued);
@@ -861,16 +1129,24 @@ final class TiPcodeAbstractInterpreter {
 	private void mergeFunctionState(Address address, AbstractState incoming, AddressSetView body,
 			Map<Address, AbstractState> localStates, ArrayDeque<Address> localWork,
 			Set<Address> localQueued) {
-		if (address == null || !body.contains(address) || !reachable.contains(address) ||
-			listing.getInstructionAt(address) == null) {
+		if (address == null) {
 			return;
 		}
-		AbstractState previous = localStates.get(address);
-		AbstractState merged = previous == null ? incoming.copy() : previous.merge(incoming);
-		if (!merged.equals(previous)) {
-			localStates.put(address, merged);
-			if (localQueued.add(address)) {
-				localWork.addLast(address);
+		incoming = incoming.copy();
+		incoming.clearUnique();
+		incoming.discardScopedMemory();
+		for (Address mapped : flowResolver.apply(incoming.instruction, address)) {
+			if (!body.contains(mapped) || !reachable.contains(mapped) ||
+				listing.getInstructionAt(mapped) == null) {
+				continue;
+			}
+			AbstractState previous = localStates.get(mapped);
+			AbstractState merged = previous == null ? incoming.copy() : previous.merge(incoming);
+			if (!merged.equals(previous)) {
+				localStates.put(mapped, merged);
+				if (localQueued.add(mapped)) {
+					localWork.addLast(mapped);
+				}
 			}
 		}
 	}
@@ -887,8 +1163,25 @@ final class TiPcodeAbstractInterpreter {
 		Executor executor = new Executor(state);
 		PcodeFrame frame = executor.begin(List.of(), Map.of());
 		PcodeOp[] ops = instruction.getPcode();
+		// Track exact within-instruction copies even when their value is opaque.
+		// Sleigh expands XOR A as temp=COPY A; temp=INT_XOR(temp,A).
+		Map<Varnode, Object> identities = new HashMap<>();
 		for (int index = 0; index < ops.length; index++) {
 			PcodeOp op = ops[index];
+			Object firstIdentity = op.getNumInputs() > 0 ?
+				identities.computeIfAbsent(op.getInput(0), k -> new Object()) : null;
+			boolean selfXor = op.getOpcode() == PcodeOp.INT_XOR &&
+				firstIdentity == identities.computeIfAbsent(op.getInput(1), k -> new Object());
+			if (instruction.getFlowType().isConditional() && op.getOpcode() == PcodeOp.CBRANCH &&
+				!op.getInput(0).isConstant()) {
+				Value condition = state.getVar(op.getInput(1), Reason.INSPECT);
+				Set<Integer> values = condition.constants16();
+				if (!condition.hasUnknown() && values.size() == 1) {
+					boolean branch = values.iterator().next() != 0;
+					long next = (instruction.getMinAddress().getUnsignedOffset() + instruction.getLength()) & 0xffff;
+					state.takesConditionalFlow = op.getInput(0).getOffset() == next ? !branch : branch;
+				}
+			}
 			AddressSpace accessSpace = null;
 			if ((op.getOpcode() == PcodeOp.LOAD || op.getOpcode() == PcodeOp.STORE) &&
 				op.getNumInputs() >= 2 && op.getInput(0).isConstant()) {
@@ -910,13 +1203,24 @@ final class TiPcodeAbstractInterpreter {
 				ioValueSink.merge(instruction.getMinAddress(), value, Value::merge);
 			}
 			try {
-				executor.stepOp(op, frame, PcodeUseropLibrary.nil());
+				if (selfXor) state.setVar(op.getOutput(), Value.constant(0, op.getOutput().getSize()));
+				else executor.stepOp(op, frame, PcodeUseropLibrary.nil());
 			}
 			catch (RuntimeException e) {
+				losses.merge("pcodeFallback/" + op.getMnemonic() + "/" + e.getClass().getSimpleName(), 1L, Long::sum);
 				Varnode output = op.getOutput();
 				if (output != null) {
 					state.setVar(output, Value.unknown(output.getSize()));
 				}
+			}
+			Varnode output = op.getOutput();
+			if (output != null) {
+				identities.keySet().removeIf(variable -> variable.getAddress().getAddressSpace()
+					.equals(output.getAddress().getAddressSpace()) &&
+					variable.getOffset() < output.getOffset() + output.getSize() &&
+					output.getOffset() < variable.getOffset() + variable.getSize());
+				identities.put(output, op.getOpcode() == PcodeOp.COPY &&
+					output.getSize() == op.getInput(0).getSize() ? firstIdentity : new Object());
 			}
 		}
 		return state;
@@ -924,36 +1228,153 @@ final class TiPcodeAbstractInterpreter {
 
 	private void propagateSuccessors(Instruction instruction, AbstractState before,
 			AbstractState after) {
+		CopiedBootTransfer copied = copiedBootTransfers.get(instruction.getMinAddress());
+		if (copied != null) {
+			// LDIR's complete memory effect is not represented by one p-code iteration.
+			// Drop forwarded cells rather than leave stale facts after the summary.
+			after.clearMemory();
+			if (after.mapping != null) after.mapping = after.mapping.write(
+				Set.of(copied.port()), Set.of(copied.value()), false, false);
+			for (String name : List.of("F", "BC", "HL", "DE", "A")) {
+				Register register = program.getRegister(name);
+				int value = switch (name) {
+					case "BC" -> 0;
+					case "HL" -> (copied.source() + 7) & 0xffff;
+					case "DE" -> (copied.destination() + 7) & 0xffff;
+					default -> copied.value();
+				};
+				after.setVar(register, name.equals("F") ? Value.unknown(register.getMinimumByteSize()) :
+					Value.constant(value, register.getMinimumByteSize()));
+			}
+			propagate(defaultSpace.getAddress(copied.target()), after);
+			return;
+		}
 		String mnemonic = instruction.getMnemonicString().toUpperCase(Locale.ROOT);
 		FlowType flowType = instruction.getFlowType();
+		if (flowType.isCall() || flowType.isJump() || flowType.isTerminal()) {
+			// Scoped bank identities are valid only within straight-line execution.
+			after.discardScopedMemory();
+			before = before.copy();
+			before.discardScopedMemory();
+		}
 		Address fallThrough = instruction.getFallThrough();
-		if (flowType.isCall()) {
+		if (flowType.isConditional() && Boolean.FALSE.equals(after.takesConditionalFlow) &&
+			(isCpuCall(instruction) || isCpuReturn(instruction))) {
+			if (fallThrough != null) propagate(fallThrough, before);
+			return;
+		}
+		if (isCpuCall(instruction)) {
 			for (Address target : flowTargets(instruction)) {
-				propagate(target, after);
+				for (Address mapped : flowTargets(after, target)) {
+					String entry = currentContext.root() + ":" + mapped;
+					Set<String> callers = entryContexts.computeIfAbsent(entry, k -> new HashSet<>());
+					String call = instruction.getMinAddress().toString();
+					if (!callers.contains(call) && callers.size() >= 8) {
+						call = "merged@" + mapped;
+						contextMerges++;
+					}
+					else {
+						callers.add(call);
+					}
+					Context callee = new Context(currentContext.root(), call);
+					if (fallThrough != null) {
+						Continuation continuation = new Continuation(currentContext, fallThrough);
+						if (continuations.computeIfAbsent(callee, k -> new HashSet<>()).add(continuation)) {
+							for (AbstractState returned : returnSummaries.getOrDefault(callee, Map.of()).values()) {
+								applyReturn(continuation, returned);
+							}
+						}
+					}
+					if (reachable.contains(mapped) && listing.getInstructionAt(mapped) != null) {
+						merge(mapped, after, callee);
+					}
+				}
 			}
-			if (flowType.isConditional() && fallThrough != null) {
+			if (flowType.isConditional() && fallThrough != null && !Boolean.TRUE.equals(after.takesConditionalFlow)) {
 				propagate(fallThrough, before);
 			}
 			return;
 		}
-		if (mnemonic.startsWith("RET")) {
+		if (isCpuReturn(instruction)) {
 			Register pc = program.getRegister("PC");
 			if (pc != null) {
 				Value returned = after.getVar(pc, Reason.INSPECT);
+				if (returned.hasUnknown() || returned.constants16().isEmpty()) {
+					unknownReturns.add(instruction.getMinAddress());
+				}
+				Map<Address, AbstractState> summaries = returnSummaries.computeIfAbsent(
+					currentContext, k -> new HashMap<>());
+				summaries.merge(instruction.getMinAddress(), after.copy(), (left, right) -> {
+					AbstractState merged = left.merge(right);
+					merged.instruction = right.instruction;
+					return merged;
+				});
+				for (Continuation continuation : continuations.getOrDefault(currentContext, Set.of())) {
+					applyReturn(continuation, after);
+				}
+				boolean exactReturn = !returned.hasUnknown() && returned.constants16().size() == 1;
+				if (!exactReturn) unknownReturns.add(instruction.getMinAddress());
 				for (int target : returned.constants16()) {
-					propagate(defaultSpace.getAddress(target), after);
+					boolean matched = continuations.getOrDefault(currentContext, Set.of()).stream()
+						.anyMatch(c -> c.address().getUnsignedOffset() == target);
+					if (!matched && exactReturn) {
+						// Synthetic return targets are jumps within the current calling context.
+						// Export them before the reachable-set gate, just like indirect jumps.
+						// Partial/unknown stacks must not manufacture discovery edges.
+						if (!returned.hasUnknown()) {
+							if (after.mapping == null) {
+								computedTargets.merge(instruction.getMinAddress(), Value.constant(target, 2), Value::merge);
+							}
+							else {
+								List<Address> mapped = after.mapping.targets(defaultSpace.getAddress(target));
+								// A joined PC set and a joined bank set are not paired alternatives.
+								// Export only a uniquely qualified destination from this context.
+								if (mapped.size() == 1) syntheticFlows.add(new SyntheticFlow(
+									instruction.getMinAddress(), mapped.get(0), after.mapping, true));
+								else losses.merge("ambiguousSyntheticReturnMapping", 1L, Long::sum);
+							}
+						}
+						propagate(defaultSpace.getAddress(target), after);
+					}
 				}
 			}
-			if (flowType.isConditional() && fallThrough != null) {
+			if (flowType.isConditional() && fallThrough != null && !Boolean.TRUE.equals(after.takesConditionalFlow)) {
 				propagate(fallThrough, before);
 			}
 			return;
 		}
-		if (fallThrough != null) {
+		if (fallThrough != null && !Boolean.TRUE.equals(after.takesConditionalFlow)) {
 			propagate(fallThrough, after);
+		}
+		if (Boolean.FALSE.equals(after.takesConditionalFlow)) return;
+		if (flowType.isComputed() && flowType.isJump()) {
+			Register pc = program.getRegister("PC");
+			if (pc != null) {
+				Value value = after.getVar(pc, Reason.INSPECT);
+				computedTargets.merge(instruction.getMinAddress(), value, Value::merge);
+				for (int target : value.constants16()) {
+					propagate(defaultSpace.getAddress(target), after);
+				}
+			}
 		}
 		for (Address target : flowTargets(instruction)) {
 			propagate(target, after);
+		}
+	}
+
+	private void applyReturn(Continuation continuation, AbstractState returned) {
+		Value pc = returned.getVar(program.getRegister("PC"), Reason.INSPECT);
+		if (pc.hasUnknown()) {
+			losses.merge("unmatchedReturn", 1L, Long::sum);
+			return; // An unknown control-stack value is not a matched return summary.
+		}
+		if (!pc.constants16().contains((int) continuation.address().getUnsignedOffset())) {
+			return;
+		}
+		for (Address mapped : flowTargets(returned, continuation.address())) {
+			if (reachable.contains(mapped) && listing.getInstructionAt(mapped) != null) {
+				merge(mapped, returned, continuation.caller());
+			}
 		}
 	}
 
@@ -965,29 +1386,58 @@ final class TiPcodeAbstractInterpreter {
 			}
 		}
 		if (result.isEmpty()) {
-			result.addAll(Arrays.asList(instruction.getFlows()));
+			result.addAll(Arrays.asList(TiBankSwitchAnalyzer.instructionFlows(instruction)));
 		}
 		return new ArrayList<>(result);
 	}
 
 	private void propagate(Address address, AbstractState state) {
-		if (address != null && reachable.contains(address) && listing.getInstructionAt(address) != null) {
-			merge(address, state);
+		if (address == null) {
+			return;
+		}
+		for (Address mapped : flowTargets(state, address)) {
+			if (reachable.contains(mapped) && listing.getInstructionAt(mapped) != null) {
+				merge(mapped, state, currentContext);
+			}
 		}
 	}
 
-	private void merge(Address address, AbstractState incoming) {
-		AbstractState previous = states.get(address);
-		AbstractState merged = previous == null ? incoming.copy() : previous.merge(incoming);
+	private List<Address> flowTargets(AbstractState state, Address target) {
+		if (state.mapping == null) return flowResolver.apply(state.instruction, target);
+		List<Address> mapped = state.mapping.targets(target);
+		if (mapped.size() == 1 && !reachable.contains(mapped.get(0))) {
+			// Calls, branches and matched returns need the same qualified discovery
+			// edge as stack-built jumps. Do not require speculative mapper decoding
+			// before the context-sensitive executor can reach its own next instruction.
+			syntheticFlows.add(new SyntheticFlow(state.instruction, mapped.get(0), state.mapping, false));
+		}
+		return mapped;
+	}
+
+	private void merge(Address address, AbstractState incoming, Context context) {
+		// P-code unique temporaries are instruction-local, not inter-instruction
+		// state. Persisting them multiplies heap use and spurious merge changes.
+		incoming = incoming.copy();
+		incoming.clearUnique();
+		if (incoming.mapping != null) incoming.mapping = incoming.mapping.atFetch(address);
+		StateKey key = new StateKey(address, context);
+		AbstractState previous = states.get(key);
+		AbstractState merged = previous == null ? incoming : previous.merge(incoming);
+		// Conditional instructions also propagate the pre-instruction state. Its
+		// source must survive joins, just like the post-instruction execution state.
+		merged.instruction = address;
 		if (!merged.equals(previous)) {
-			states.put(address, merged);
-			if (queued.add(address)) {
-				work.addLast(address);
+			states.put(key, merged);
+			if (queued.add(key)) {
+				work.addLast(key);
 			}
 		}
 	}
 
 	Pointer pointerAt(Address instruction, int pcodeIndex) {
+		if (truncated) {
+			return new Pointer(Set.of(), List.of(), true);
+		}
 		Value value = pointers.get(new AccessKey(instruction, pcodeIndex));
 		Value local = functionPointers.get(new AccessKey(instruction, pcodeIndex));
 		if (local != null && !local.hasUnknown() &&
@@ -1006,7 +1456,7 @@ final class TiPcodeAbstractInterpreter {
 			return null;
 		}
 		return new IoWrite(ports.constants16(), values.constants16(), ports.hasUnknown(),
-			values.hasUnknown());
+			values.hasUnknown() || truncated);
 	}
 
 	private static long mask(int size) {

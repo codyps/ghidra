@@ -215,6 +215,9 @@ enum TiCalculatorModel {
 
 	int[] affectedWindows(int port) {
 		port = normalizeBankPort(port);
+		if (isMaskedHighPagePort(port)) {
+			return new int[0];
+		}
 		if (hasFlashMapperLatches()) {
 			return switch (port) {
 				case 4 -> new int[] { 1, 2, 3 };
@@ -229,6 +232,14 @@ enum TiCalculatorModel {
 				port == 6 ? new int[] { 2 } : switchableWindows();
 			default -> switchableWindows();
 		};
+	}
+
+	// The high ROM address bits lie above every supported monochrome flash chip.
+	// Normalize first: on the original 83 Plus these ports alias ordinary ports.
+	boolean isMaskedHighPagePort(int port) {
+		port = normalizeBankPort(port);
+		return hasFlashMapperLatches() && this != TI83P &&
+			(port == 0x0e || port == 0x0f) && romSize / PAGE_SIZE <= 128;
 	}
 
 	Page decodeFlashLatch(int port, int value) {
@@ -383,22 +394,22 @@ enum TiCalculatorModel {
 	 */
 	static TiCalculatorModel detect(ByteProvider provider) throws IOException {
 		long length = provider.length();
-		if (length >= 0x8000 && length < 0x9000) {
+		if (TI81.acceptsLength(length)) {
 			return TI81;
 		}
-		if (length >= 0x20000 && length < 0x2c000) {
+		if (TI82.acceptsLength(length)) {
 			return contains(provider, "CATALOG", 0, 0x20000) ? TI85 : TI82;
 		}
-		if (length >= 0x40000 && length < 0x4c000) {
+		if (TI83.acceptsLength(length)) {
 			return contains(provider, "TI82", 0, 0x40000) ? TI83 : TI86;
 		}
-		if (length >= 0x80000 && length < 0x8c000) {
+		if (TI83P.acceptsLength(length)) {
 			return contains(provider, "TI-83 Plus", 0, 8 * PAGE_SIZE) ? TI83P : null;
 		}
-		if (length >= 0x100000 && length < 0x124000) {
+		if (TI84P.acceptsLength(length)) {
 			return TI84P;
 		}
-		if (length >= 0x200000 && length < 0x224000) {
+		if (TI84PSE.acceptsLength(length)) {
 			if (contains(provider, new byte[] { (byte) 0xed, (byte) 0xef }, 0x1fc000,
 				PAGE_SIZE)) {
 				return null;
@@ -409,12 +420,7 @@ enum TiCalculatorModel {
 	}
 
 	static boolean isSupportedLength(long length) {
-		return (length >= 0x8000 && length < 0x9000) ||
-			(length >= 0x20000 && length < 0x2c000) ||
-			(length >= 0x40000 && length < 0x4c000) ||
-			(length >= 0x80000 && length < 0x8c000) ||
-			(length >= 0x100000 && length < 0x124000) ||
-			(length >= 0x200000 && length < 0x224000);
+		return java.util.Arrays.stream(values()).anyMatch(model -> model.acceptsLength(length));
 	}
 
 	private static boolean contains(ByteProvider provider, String needle, long start, int length)
