@@ -39,6 +39,8 @@ import ghidra.util.task.TaskMonitor;
 abstract class TiPlusLinkServiceAnalyzer extends AbstractAnalyzer {
 	private static final byte[] DISPATCH_PREFIX = HexFormat.of().parseHex(
 		"e5e5e5f5c5d5e5210f0039562b5e1313732372db064f");
+	private static final byte[] TI83_EARLY_TABLE_SELECT =
+		HexFormat.of().parseHex("cbb43e1b1811cbbc3e1f");
 	private static final byte[] TI83_TABLE_SELECT = HexFormat.of().parseHex("cbb43e7b181bcbbc3e7f");
 	private static final byte[] TI84_TABLE_SELECT = HexFormat.of().parseHex("cbb23e7b1809cbba3e7f");
 	private static final String JUMP_DISPATCH =
@@ -89,7 +91,7 @@ abstract class TiPlusLinkServiceAnalyzer extends AbstractAnalyzer {
 	private static final String TI83_DIRECTORY =
 		"cd ?? ?? 21 ?? ?? cd ?? ?? fd cb 12 d6 cd ?? ?? 22 7d 86 3e 15";
 
-	private record BankCall(Address operands, Address continuation, Address target) {}
+	record BankCall(Address operands, Address continuation, Address target) {}
 	private record UsbServices(Address bankJumpDispatcher, Address commandJump,
 			Set<Address> commandHandlers) {}
 	private final List<TiCalculatorModel> models;
@@ -114,7 +116,7 @@ abstract class TiPlusLinkServiceAnalyzer extends AbstractAnalyzer {
 		return models.stream().filter(model -> model.displayName().equals(name)).findFirst().orElse(null);
 	}
 
-	private static int pageMask(TiCalculatorModel model) {
+	static int pageMask(TiCalculatorModel model) {
 		return model.romPages() - 1;
 	}
 
@@ -142,12 +144,8 @@ abstract class TiPlusLinkServiceAnalyzer extends AbstractAnalyzer {
 		codeBanks.add(page);
 		Map<Address, BankCall> fixedBridges = new TreeMap<>();
 		try {
-			Address vector = fixed.getAddress(0x28);
-			dispatcher = fixed.getAddress(Short.toUnsignedInt(memory.getShort(vector.add(1))));
-			if (memory.getByte(vector) != (byte) 0xc3 || dispatcher.getOffset() > 0x3f80 ||
-				!matches(memory, dispatcher, DISPATCH_PREFIX) ||
-				!matches(memory, dispatcher.add(usb ? 0x2f : 0x30),
-					usb ? TI84_TABLE_SELECT : TI83_TABLE_SELECT)) {
+			dispatcher = verifiedDispatcher(program, usb);
+			if (dispatcher == null) {
 				log.appendMsg(getName(), "Could not verify the fixed-ROM B_CALL dispatcher");
 				return false;
 			}
@@ -415,7 +413,7 @@ abstract class TiPlusLinkServiceAnalyzer extends AbstractAnalyzer {
 		}
 	}
 
-	private static void markOperands(Listing listing, BankCall call, MessageLog log) {
+	static void markOperands(Listing listing, BankCall call, MessageLog log) {
 		Address operand = call.operands();
 		int length = call.continuation() == null ? 3 : 2;
 		if (!listing.isUndefined(operand, operand.add(length - 1))) {
@@ -442,8 +440,34 @@ abstract class TiPlusLinkServiceAnalyzer extends AbstractAnalyzer {
 		return new BankCall(operands, null, readTarget(memory, operands, null, mask));
 	}
 
-	private static BankCall decodeBankCall(Memory memory, MemoryBlock page, MemoryBlock osTable,
+	static Address verifiedDispatcher(Program program, boolean usb) throws MemoryAccessException {
+		var fixed = program.getAddressFactory().getDefaultAddressSpace();
+		var memory = program.getMemory();
+		Address vector = fixed.getAddress(0x28);
+		if (!memory.getLoadedAndInitializedAddressSet().contains(vector, vector.add(2)) ||
+			memory.getByte(vector) != (byte) 0xc3) {
+			return null;
+		}
+		var dispatcher = fixed.getAddress(Short.toUnsignedInt(memory.getShort(vector.add(1))));
+		if (dispatcher.getOffset() > 0x3f80 ||
+			!memory.getLoadedAndInitializedAddressSet().contains(dispatcher, dispatcher.add(0x39)) ||
+			!matches(memory, dispatcher, DISPATCH_PREFIX) ||
+			!matches(memory, dispatcher.add(usb ? 0x2f : 0x30),
+				usb ? TI84_TABLE_SELECT : TI83_TABLE_SELECT) &&
+				(usb || !matches(memory, dispatcher.add(0x30), TI83_EARLY_TABLE_SELECT))) {
+			return null;
+		}
+		return dispatcher;
+	}
+
+	static BankCall decodeBankCall(Memory memory, MemoryBlock page, MemoryBlock osTable,
 			MemoryBlock bootTable, Address at, int mask, boolean usb) {
+		return decodeBankCall(memory, page, osTable, bootTable, at, mask,
+			usb ? 0x531d : 0x50e9, usb ? 0x810e : 0x80d5);
+	}
+
+	static BankCall decodeBankCall(Memory memory, MemoryBlock page, MemoryBlock osTable,
+			MemoryBlock bootTable, Address at, int mask, int osLimit, int bootLimit) {
 		if (!page.contains(at.add(3))) {
 			return null;
 		}
@@ -454,10 +478,11 @@ abstract class TiPlusLinkServiceAnalyzer extends AbstractAnalyzer {
 			Address selector = at.add(1);
 			int value = Short.toUnsignedInt(memory.getShort(selector));
 			// Resolve only selectors in the table ranges shared by the supported firmware.
-			MemoryBlock table = value >= 0x4000 && value <= (usb ? 0x531d : 0x50e9) ? osTable :
-				value >= 0x8018 && value <= (usb ? 0x810e : 0x80d5) ? bootTable : null;
+			MemoryBlock table = value >= 0x4000 && value <= osLimit ? osTable :
+				value >= 0x8018 && value <= bootLimit ? bootTable : null;
 			Address target = table == null || (value & 0x3fff) % 3 != 0 ? null :
-				readEntry(memory, table, value, page, mask);
+				readEntry(memory, table, value,
+					page.getName().startsWith("WIN1_ROM_") ? page : null, mask);
 			return new BankCall(selector, at.add(3), target);
 		}
 		catch (MemoryAccessException e) {
@@ -484,7 +509,7 @@ abstract class TiPlusLinkServiceAnalyzer extends AbstractAnalyzer {
 		return targetBlock == null ? null : targetBlock.getStart().add(address - 0x4000);
 	}
 
-	private static MemoryBlock bank(Memory memory, int page) {
+	static MemoryBlock bank(Memory memory, int page) {
 		return memory.getBlock("WIN1_ROM_%02X".formatted(page));
 	}
 

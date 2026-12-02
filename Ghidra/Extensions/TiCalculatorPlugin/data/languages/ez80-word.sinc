@@ -1,0 +1,200 @@
+# This file is instantiated for the two execution widths independently of
+# ImmWord, whose encoding width comes from the instruction stream.
+@if LONG == "0"
+@define BC "BC16"
+@define DE "DE16"
+@define HL "HL16"
+@define IX "IX16"
+@define IY "IY16"
+@define GET "getShortWord"
+@define PUT "putShortWord"
+@define OPDE "DeShort"
+@define OPHL "HlShort"
+@define OPIX "IxShort"
+@define OPIY "IyShort"
+@define OPSP "SpShort"
+@define PAIR "PairShort"
+
+macro getShortWord(result, address) {
+	local full:3 = address;
+	local low:2 = full:2;
+	readShortWord(result, low);
+}
+macro putShortWord(address, value) {
+	local full:3 = address;
+	local low:2 = full:2;
+	writeShortWord(low, value);
+}
+
+WordAddress: "("^ImmWord^")" is wide=0 & ImmWord { export ImmWord; }
+PairShort: pairName is pairName & $(RP) { export $(RP); }
+DeShort: "DE" is epsilon { export $(DE); }
+HlShort: "HL" is epsilon { export $(HL); }
+IxShort: "IX" is epsilon { export $(IX); }
+IyShort: "IY" is epsilon { export $(IY); }
+SpShort: "SP" is epsilon { export $(SP); }
+@endif
+
+@if LONG == "1"
+@define BC "BC24"
+@define DE "DE24"
+@define HL "HL24"
+@define IX "IX24"
+@define IY "IY24"
+@define GET "getLongWord"
+@define PUT "putLongWord"
+@define OPDE "DeLong"
+@define OPHL "HlLong"
+@define OPIX "IxLong"
+@define OPIY "IyLong"
+@define OPSP "SpLong"
+@define PAIR "PairLong"
+
+macro getLongWord(result, address) {
+	local ptr:3 = address;
+	result = *:3 ptr;
+}
+macro putLongWord(address, value) {
+	local ptr:3 = address;
+	*:3 ptr = value;
+}
+
+WordAddress: "("^ImmWord^")" is wide=1 & ImmWord { export ImmWord; }
+PairLong: pairName is pairName & $(RP) { export $(RP); }
+DeLong: "DE" is epsilon { export $(DE); }
+HlLong: "HL" is epsilon { export $(HL); }
+IxLong: "IX" is epsilon { export $(IX); }
+IyLong: "IY" is epsilon { export $(IY); }
+SpLong: "SP" is epsilon { export $(SP); }
+@endif
+
+with insn: wide=$(LONG) {
+:"LD"^Suffix $(PAIR),ImmWord is Suffix & group=0 & low4=1 & $(PAIR); ImmWord {
+	$(PAIR) = ImmWord:$(WIDTH);
+}
+:"LD"^Suffix $(OPIX),ImmWord is $(OPIX) & Suffix & op=0xdd; op=0x21; ImmWord {
+	$(IX) = ImmWord:$(WIDTH);
+}
+:"LD"^Suffix $(OPIY),ImmWord is $(OPIY) & Suffix & op=0xfd; op=0x21; ImmWord {
+	$(IY) = ImmWord:$(WIDTH);
+}
+:"LD"^Suffix $(OPHL),WordAddress is $(OPHL) & Suffix & op=0x2a; WordAddress { $(GET)($(HL), WordAddress); }
+:"LD"^Suffix $(OPIX),WordAddress is $(OPIX) & Suffix & op=0xdd; op=0x2a; WordAddress { $(GET)($(IX), WordAddress); }
+:"LD"^Suffix $(OPIY),WordAddress is $(OPIY) & Suffix & op=0xfd; op=0x2a; WordAddress { $(GET)($(IY), WordAddress); }
+:"LD"^Suffix $(PAIR),WordAddress is Suffix & op=0xed; group=1 & low4=0xb & $(PAIR); WordAddress {
+	$(GET)($(PAIR), WordAddress);
+}
+:"LD"^Suffix WordAddress,$(OPHL) is $(OPHL) & Suffix & op=0x22; WordAddress { $(PUT)(WordAddress, $(HL)); }
+:"LD"^Suffix WordAddress,$(OPIX) is $(OPIX) & Suffix & op=0xdd; op=0x22; WordAddress { $(PUT)(WordAddress, $(IX)); }
+:"LD"^Suffix WordAddress,$(OPIY) is $(OPIY) & Suffix & op=0xfd; op=0x22; WordAddress { $(PUT)(WordAddress, $(IY)); }
+:"LD"^Suffix WordAddress,$(PAIR) is Suffix & op=0xed; group=1 & low4=3 & $(PAIR); WordAddress {
+	$(PUT)(WordAddress, $(PAIR));
+}
+
+:"LD"^Suffix $(OPSP),$(OPHL) is $(OPHL) & $(OPSP) & Suffix & op=0xf9 { $(SP) = $(HL); }
+:"LD"^Suffix $(OPSP),$(OPIX) is $(OPIX) & $(OPSP) & Suffix & op=0xdd; op=0xf9 { $(SP) = $(IX); }
+:"LD"^Suffix $(OPSP),$(OPIY) is $(OPIY) & $(OPSP) & Suffix & op=0xfd; op=0xf9 { $(SP) = $(IY); }
+
+:"PUSH"^Suffix $(PAIR) is Suffix & group=3 & low4=5 & p<3 & $(PAIR) { $(PUSH)($(PAIR)); }
+:"POP"^Suffix $(PAIR) is Suffix & group=3 & low4=1 & p<3 & $(PAIR) { $(POP)($(PAIR)); }
+:"PUSH"^Suffix $(OPIX) is $(OPIX) & Suffix & op=0xdd; op=0xe5 { $(PUSH)($(IX)); }
+:"PUSH"^Suffix $(OPIY) is $(OPIY) & Suffix & op=0xfd; op=0xe5 { $(PUSH)($(IY)); }
+:"POP"^Suffix $(OPIX) is $(OPIX) & Suffix & op=0xdd; op=0xe1 { $(POP)($(IX)); }
+:"POP"^Suffix $(OPIY) is $(OPIY) & Suffix & op=0xfd; op=0xe1 { $(POP)($(IY)); }
+
+:"EX"^Suffix $(OPDE),$(OPHL) is $(OPDE) & $(OPHL) & Suffix & op=0xeb {
+	local tmp:$(WIDTH) = $(DE);
+	$(DE) = $(HL);
+	$(HL) = tmp;
+}
+:"EX"^Suffix "(SP)",$(OPHL) is $(OPHL) & Suffix & op=0xe3 {
+	local tmp:$(WIDTH) = $(HL);
+	$(GET)($(HL), zext($(SP)));
+	$(PUT)(zext($(SP)), tmp);
+}
+:"EX"^Suffix "(SP)",$(OPIX) is $(OPIX) & Suffix & op=0xdd; op=0xe3 {
+	local tmp:$(WIDTH) = $(IX);
+	$(GET)($(IX), zext($(SP)));
+	$(PUT)(zext($(SP)), tmp);
+}
+:"EX"^Suffix "(SP)",$(OPIY) is $(OPIY) & Suffix & op=0xfd; op=0xe3 {
+	local tmp:$(WIDTH) = $(IY);
+	$(GET)($(IY), zext($(SP)));
+	$(PUT)(zext($(SP)), tmp);
+}
+
+:"INC"^Suffix $(PAIR) is Suffix & group=0 & low4=3 & $(PAIR) { $(PAIR) = $(PAIR) + 1; }
+:"DEC"^Suffix $(PAIR) is Suffix & group=0 & low4=0xb & $(PAIR) { $(PAIR) = $(PAIR) - 1; }
+:"INC"^Suffix $(OPIX) is $(OPIX) & Suffix & op=0xdd; op=0x23 { $(IX) = $(IX) + 1; }
+:"INC"^Suffix $(OPIY) is $(OPIY) & Suffix & op=0xfd; op=0x23 { $(IY) = $(IY) + 1; }
+:"DEC"^Suffix $(OPIX) is $(OPIX) & Suffix & op=0xdd; op=0x2b { $(IX) = $(IX) - 1; }
+:"DEC"^Suffix $(OPIY) is $(OPIY) & Suffix & op=0xfd; op=0x2b { $(IY) = $(IY) - 1; }
+
+:"ADD"^Suffix $(OPHL),$(PAIR) is $(OPHL) & Suffix & group=0 & low4=9 & $(PAIR) { addWord($(HL), $(PAIR)); }
+:"ADD"^Suffix $(OPIX),$(PAIR) is $(OPIX) & Suffix & op=0xdd; group=0 & low4=9 & p!=2 & $(PAIR) { addWord($(IX), $(PAIR)); }
+:"ADD"^Suffix $(OPIY),$(PAIR) is $(OPIY) & Suffix & op=0xfd; group=0 & low4=9 & p!=2 & $(PAIR) { addWord($(IY), $(PAIR)); }
+:"ADD"^Suffix "IX","IX" is Suffix & op=0xdd; op=0x29 { addWord($(IX), $(IX)); }
+:"ADD"^Suffix "IY","IY" is Suffix & op=0xfd; op=0x29 { addWord($(IY), $(IY)); }
+:"ADC"^Suffix $(OPHL),$(PAIR) is $(OPHL) & Suffix & op=0xed; group=1 & low4=0xa & $(PAIR) { adcWord($(HL), $(PAIR)); }
+:"SBC"^Suffix $(OPHL),$(PAIR) is $(OPHL) & Suffix & op=0xed; group=1 & low4=2 & $(PAIR) { sbcWord($(HL), $(PAIR)); }
+:"MLT"^Suffix $(PAIR) is Suffix & op=0xed; group=1 & low4=0xc & $(PAIR) {
+	local lo:1 = $(PAIR):1;
+	local hi:1 = $(PAIR)(1);
+	$(PAIR) = zext(lo) * zext(hi);
+}
+
+:"LEA"^Suffix $(PAIR),IxDisp is Suffix & op=0xed; group=0 & low4=2 & p<3 & $(PAIR); IxDisp { $(PAIR) = IxDisp:$(WIDTH); }
+:"LEA"^Suffix $(PAIR),IyDisp is Suffix & op=0xed; group=0 & low4=3 & p<3 & $(PAIR); IyDisp { $(PAIR) = IyDisp:$(WIDTH); }
+:"LEA"^Suffix $(OPIX),IxDisp is $(OPIX) & Suffix & op=0xed; op=0x32; IxDisp { $(IX) = IxDisp:$(WIDTH); }
+:"LEA"^Suffix $(OPIY),IyDisp is $(OPIY) & Suffix & op=0xed; op=0x33; IyDisp { $(IY) = IyDisp:$(WIDTH); }
+:"LEA"^Suffix $(OPIX),IyDisp is $(OPIX) & Suffix & op=0xed; op=0x54; IyDisp { $(IX) = IyDisp:$(WIDTH); }
+:"LEA"^Suffix $(OPIY),IxDisp is $(OPIY) & Suffix & op=0xed; op=0x55; IxDisp { $(IY) = IxDisp:$(WIDTH); }
+:"PEA"^Suffix IxDisp is Suffix & op=0xed; op=0x65; IxDisp { $(PUSH)(IxDisp:$(WIDTH)); }
+:"PEA"^Suffix IyDisp is Suffix & op=0xed; op=0x66; IyDisp { $(PUSH)(IyDisp:$(WIDTH)); }
+
+:"LD"^Suffix $(PAIR),"(HL)" is Suffix & op=0xed; group=0 & low4=7 & p<3 & $(PAIR) {
+	$(GET)($(PAIR), zext($(HL)));
+}
+:"LD"^Suffix "(HL)",$(PAIR) is Suffix & op=0xed; group=0 & low4=0xf & p<3 & $(PAIR) {
+	$(PUT)(zext($(HL)), $(PAIR));
+}
+:"LD"^Suffix $(OPIX),"(HL)" is $(OPIX) & Suffix & op=0xed; op=0x37 { $(GET)($(IX), zext($(HL))); }
+:"LD"^Suffix $(OPIY),"(HL)" is $(OPIY) & Suffix & op=0xed; op=0x31 { $(GET)($(IY), zext($(HL))); }
+:"LD"^Suffix "(HL)",$(OPIX) is $(OPIX) & Suffix & op=0xed; op=0x3f { $(PUT)(zext($(HL)), $(IX)); }
+:"LD"^Suffix "(HL)",$(OPIY) is $(OPIY) & Suffix & op=0xed; op=0x3e { $(PUT)(zext($(HL)), $(IY)); }
+
+:"LD"^Suffix $(PAIR),"("^IxDisp^")" is Suffix & op=0xdd; group=0 & low4=7 & p<3 & $(PAIR); IxDisp {
+	$(GET)($(PAIR), IxDisp);
+}
+:"LD"^Suffix $(PAIR),"("^IyDisp^")" is Suffix & op=0xfd; group=0 & low4=7 & p<3 & $(PAIR); IyDisp {
+	$(GET)($(PAIR), IyDisp);
+}
+:"LD"^Suffix "("^IxDisp^")",$(PAIR) is Suffix & op=0xdd; group=0 & low4=0xf & p<3 & $(PAIR); IxDisp {
+	$(PUT)(IxDisp, $(PAIR));
+}
+:"LD"^Suffix "("^IyDisp^")",$(PAIR) is Suffix & op=0xfd; group=0 & low4=0xf & p<3 & $(PAIR); IyDisp {
+	$(PUT)(IyDisp, $(PAIR));
+}
+:"LD"^Suffix $(OPIX),"("^IxDisp^")" is $(OPIX) & Suffix & op=0xdd; op=0x37; IxDisp { $(GET)($(IX), IxDisp); }
+:"LD"^Suffix $(OPIY),"("^IyDisp^")" is $(OPIY) & Suffix & op=0xfd; op=0x37; IyDisp { $(GET)($(IY), IyDisp); }
+:"LD"^Suffix $(OPIY),"("^IxDisp^")" is $(OPIY) & Suffix & op=0xdd; op=0x31; IxDisp { $(GET)($(IY), IxDisp); }
+:"LD"^Suffix $(OPIX),"("^IyDisp^")" is $(OPIX) & Suffix & op=0xfd; op=0x31; IyDisp { $(GET)($(IX), IyDisp); }
+:"LD"^Suffix "("^IxDisp^")",$(OPIX) is $(OPIX) & Suffix & op=0xdd; op=0x3f; IxDisp { $(PUT)(IxDisp, $(IX)); }
+:"LD"^Suffix "("^IyDisp^")",$(OPIY) is $(OPIY) & Suffix & op=0xfd; op=0x3f; IyDisp { $(PUT)(IyDisp, $(IY)); }
+:"LD"^Suffix "("^IxDisp^")",$(OPIY) is $(OPIY) & Suffix & op=0xdd; op=0x3e; IxDisp { $(PUT)(IxDisp, $(IY)); }
+:"LD"^Suffix "("^IyDisp^")",$(OPIX) is $(OPIX) & Suffix & op=0xfd; op=0x3e; IyDisp { $(PUT)(IyDisp, $(IX)); }
+}
+
+@undef BC
+@undef DE
+@undef HL
+@undef IX
+@undef IY
+@undef GET
+@undef PUT
+@undef OPDE
+@undef OPHL
+@undef OPIX
+@undef OPIY
+@undef OPSP
+@undef PAIR

@@ -22,11 +22,16 @@ import java.nio.file.*;
 import java.util.*;
 import org.junit.*;
 import ghidra.app.cmd.disassemble.DisassembleCommand;
+import ghidra.app.plugin.core.analysis.AutoAnalysisManager;
 import ghidra.app.util.bin.ByteArrayProvider;
 import ghidra.app.util.importer.ProgramLoader;
 import ghidra.program.model.address.*;
+import ghidra.program.model.data.DWordDataType;
+import ghidra.program.model.data.Undefined4DataType;
+import ghidra.program.model.listing.CodeUnit;
 import ghidra.program.model.listing.Instruction;
 import ghidra.program.model.listing.Program;
+import ghidra.program.model.symbol.RefType;
 import ghidra.test.AbstractGhidraHeadedIntegrationTest;
 import ghidra.util.task.TaskMonitor;
 
@@ -94,6 +99,74 @@ public class Ti68kLoaderTest extends AbstractGhidraHeadedIntegrationTest {
 				program.release(this);
 			}
 		}
+	}
+
+	@Test
+	public void analyzesVectorsAndDistinguishesRomCallsFromData() throws Exception {
+		byte[] update = new byte[0x800];
+		var bytes = ByteBuffer.wrap(update);
+		int start = 0x812000;
+		int entry = start + 0x188;
+		int handler = start + 0x600;
+		int heapAlloc = start + 0x620;
+		bytes.putShort(0, (short) 0x800f).putInt(2, update.length - 6)
+			.putShort(6, (short) 0x8011).put(8, (byte) 9)
+			.putInt(0x88, 0x4c00).putInt(0x8c, entry)
+			.putInt(0x88 + 0x84, handler) // TRAP #1.
+			.putInt(0x88 + 0x30, start + 0x640) // Reserved, even when it resembles a pointer.
+			.putInt(0x88 + 0x70, 0x800100) // Boot code is absent from an update.
+			.putInt(0x88 + 0xc8, start + 0x200).putInt(0x1fc, 0xa0);
+		bytes.putShort(0x188, (short) 0x4e41).putShort(0x18a, (short) 0x4e75);
+		bytes.putShort(0x600, (short) 0x4e73).putShort(0x620, (short) 0x4e75);
+		bytes.putInt(0x200 + 4 * 0x2f, 0x665c).putInt(0x200 + 4 * 0x90, heapAlloc);
+		bytes.putInt(0x200 + 4 * 0x96, start + 0x621); // Odd routine pointer.
+		bytes.putInt(0x200 + 4 * 0x97, start + 0x660)
+			.putInt(0x200 + 4 * 0x9a, start + 0x660); // Shared placeholder.
+		try (var results = ProgramLoader.builder().source(update).name("vectors.tib")
+				.loaders(Ti68kLoader.class).load()) {
+			var program = results.getPrimaryDomainObject(this);
+			int tx = program.startTransaction("Analyze synthetic AMS");
+			try {
+				var space = program.getAddressFactory().getDefaultAddressSpace();
+				program.getListing().createData(space.getAddress(entry), Undefined4DataType.dataType);
+				analyze(program);
+				assertNotNull(program.getFunctionManager().getFunctionAt(space.getAddress(entry)));
+				assertEquals(handler, symbol(program, "OS_TRAP_1").getOffset());
+				assertNotNull(program.getFunctionManager().getFunctionAt(space.getAddress(handler)));
+				assertEquals(heapAlloc, symbol(program, "HeapAlloc").getOffset());
+				assertNotNull(program.getFunctionManager().getFunctionAt(space.getAddress(heapAlloc)));
+				assertEquals(0x665c, symbol(program, "ScrRect").getOffset());
+				assertNull(program.getFunctionManager().getFunctionAt(space.getAddress(0x665c)));
+				assertNull(program.getListing().getInstructionAt(space.getAddress(start + 0x640)));
+				for (String name : List.of("DBUS_IRQ4", "HeapDeref", "HeapFree", "HeapLock")) {
+					assertFalse(name, program.getSymbolTable().getSymbols(name).hasNext());
+				}
+
+				var romSlot = symbol(program, "OS_TRAP_1_VECTOR");
+				var ramSlot = symbol(program, "RAM_TRAP_1_VECTOR");
+				assertEquals(0x84, ramSlot.getOffset());
+				assertEquals(4, program.getListing().getDataAt(romSlot).getLength());
+				assertEquals(RefType.READ, program.getReferenceManager()
+					.getReference(space.getAddress(entry), ramSlot, CodeUnit.MNEMONIC)
+					.getReferenceType());
+				assertNull(program.getReferenceManager().getReference(space.getAddress(entry),
+					space.getAddress(handler), CodeUnit.MNEMONIC));
+				assertEquals(0xc8, symbol(program, "AMS_ROM_CALL_TABLE_PTR").getOffset());
+				assertTrue(program.getMemory().getBlock("TI_IO_HW3").isVolatile());
+				assertEquals(0x710046, symbol(program, "RTC_SECONDS").getOffset());
+			}
+			finally {
+				program.endTransaction(tx, false);
+				program.release(this);
+			}
+		}
+	}
+
+	private static void analyze(Program program) {
+		var manager = AutoAnalysisManager.getAnalysisManager(program);
+		manager.initializeOptions();
+		manager.reAnalyzeAll(null);
+		manager.startAnalysis(TaskMonitor.DUMMY);
 	}
 
 	private static Address symbol(Program program, String name) {
@@ -185,6 +258,81 @@ public class Ti68kLoaderTest extends AbstractGhidraHeadedIntegrationTest {
 	}
 
 	@Test
+	public void analyzesRepresentativeRawRomForEachModel() throws Exception {
+		String dir = System.getenv("TI_68K_FIRMWARE");
+		Assume.assumeNotNull(dir);
+		var names = List.of("ti89v209.rom", "ti92v111.rom", "ti92pv209.rom", "voyage200v310.rom",
+			"ti89tv310.rom");
+		var images = names.stream().map(name -> Path.of(dir, name)).filter(Files::isRegularFile)
+			.toList();
+		Assume.assumeFalse(images.isEmpty());
+		for (var image : images) {
+			try (var results = ProgramLoader.builder().source(image.toFile())
+					.loaders(Ti68kLoader.class).load()) {
+				var program = results.getPrimaryDomainObject(this);
+				int tx = program.startTransaction("Analyze representative TI 68k ROM");
+				try {
+					analyze(program);
+					var name = image.getFileName().toString();
+					var functions = program.getFunctionManager();
+					var memory = program.getMemory();
+					boolean maskRom = name.equals("ti92v111.rom");
+					assertNotNull(name, functions.getFunctionAt(symbol(program, "RESET_ENTRY")));
+					String prefix = maskRom ? "BOOT" : "OS";
+					assertNotNull(name, functions.getFunctionAt(symbol(program, prefix + "_LINE_F")));
+					assertNotNull(name, functions.getFunctionAt(symbol(program, "DBUS_IRQ4")));
+					assertEquals(0x60001b, symbol(program, "KEYBOARD_COLUMN_STATUS").getOffset());
+					boolean hw2 = !maskRom && !name.equals("ti89v209.rom");
+					assertEquals(name, hw2, memory.getBlock("TI_IO_HW2") != null);
+					assertEquals(name, name.equals("ti89tv310.rom"), memory.getBlock("TI_IO_HW3") != null);
+					if (!maskRom) {
+						assertNotNull(name, functions.getFunctionAt(symbol(program, "OS_ENTRY")));
+						assertNotNull(name, functions.getFunctionAt(symbol(program, "HeapAlloc")));
+						assertTrue(name, memory.getBlock("RAM").contains(symbol(program, "top_estack")));
+					}
+					if (name.equals("voyage200v310.rom") || name.equals("ti89tv310.rom")) {
+						var bootIrq = symbol(program, "BOOT_IRQ1_VECTOR");
+						var osIrq = symbol(program, "OS_IRQ1_VECTOR");
+						assertNotEquals(memory.getInt(bootIrq), memory.getInt(osIrq));
+						assertTrue(program.getListing().getDataAt(bootIrq).getDataType()
+							.isEquivalent(DWordDataType.dataType));
+						assertFalse(program.getSymbolTable().getSymbols("BOOT_IRQ1").hasNext());
+						assertNotNull(functions.getFunctionAt(symbol(program, "OS_IRQ1")));
+					}
+					int vectorSlots = 0;
+					var table = symbol(program, prefix + "_VECTORS");
+					for (int slot = 1; slot < 48; slot++) {
+						long destination = Integer.toUnsignedLong(memory.getInt(table.add(4L * slot)));
+						if (functions.getFunctionAt(table.getAddressSpace().getAddress(destination)) != null) {
+							vectorSlots++;
+						}
+					}
+					assertEquals(name, 35, vectorSlots);
+					int trapReferences = 0;
+					for (var instruction : program.getListing().getInstructions(true)) {
+						if (!instruction.getMnemonicString().equals("trap")) {
+							continue;
+						}
+						long slot = 0x80 + 4 * instruction.getScalar(0).getUnsignedValue();
+						var ref = program.getReferenceManager().getReference(instruction.getAddress(),
+							instruction.getAddress().getAddressSpace().getAddress(slot), CodeUnit.MNEMONIC);
+						assertNotNull(name + " " + instruction.getAddress(), ref);
+						assertEquals(RefType.READ, ref.getReferenceType());
+						trapReferences++;
+					}
+					assertTrue(name, trapReferences > 0);
+					System.out.printf("TI68K_ANALYSIS\t%s\tfunctions=%d\tvector_slots=%d\ttrap_references=%d%n",
+						name, functions.getFunctionCount(), vectorSlots, trapReferences);
+				}
+				finally {
+					program.endTransaction(tx, false);
+					program.release(this);
+				}
+			}
+		}
+	}
+
+	@Test
 	public void importLocalCorpus() throws Exception {
 		String dir = System.getenv("TI_68K_FIRMWARE");
 		Assume.assumeNotNull(dir);
@@ -213,6 +361,11 @@ public class Ti68kLoaderTest extends AbstractGhidraHeadedIntegrationTest {
 						String model = program.getOptions(Program.PROGRAM_INFO)
 							.getString(TiCalculatorLoader.MODEL_PROPERTY, "");
 						assertEquals(input.toString(), !model.equals("TI-92"), count > 0);
+						if (count > 0) {
+							assertEquals(symbol(program, "OS_ENTRY").getOffset(),
+								Integer.toUnsignedLong(program.getMemory().getInt(
+									symbol(program, "OS_VECTORS").add(4))));
+						}
 						checkLink(program, model, input.getFileName().toString());
 						System.out.printf("TI68K\t%s\t%s\t%s\t%s\t%s\t%d%n", input.getFileName(),
 							model,

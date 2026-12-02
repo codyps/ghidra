@@ -16,7 +16,6 @@
 package com.codyps.ghidra.ticalc;
 
 import java.io.IOException;
-import java.math.BigInteger;
 import java.nio.charset.StandardCharsets;
 import java.util.Arrays;
 import java.util.Collection;
@@ -37,7 +36,7 @@ public class Ti84CeLoader extends AbstractProgramWrapperLoader {
 	static final int FLASH_SIZE = 0x400000;
 	static final String LANGUAGE = "ez80:LE:24:default";
 
-	private static final int OS_BASE = 0x020100;
+	private static final int OS_BASE = Ti84CeFirmware.OS_BASE;
 	private static final int HEADER = 0x4e;
 	private static final int OS_OFFSET = HEADER + 0x100;
 	private static final byte[] TIFL = "**TIFL**".getBytes(StandardCharsets.US_ASCII);
@@ -71,33 +70,6 @@ public class Ti84CeLoader extends AbstractProgramWrapperLoader {
 			return null;
 		}
 		return new Image(OS_BASE, OS_OFFSET, (int) length);
-	}
-
-	private static void markOsEntries(Program program, Address start, Address end) throws Exception {
-		for (String name : List.of("ADL", "mode_l", "mode_il")) {
-			program.getProgramContext().setValue(program.getRegister(name), start, end, BigInteger.ONE);
-		}
-		markJump(program, start, end, 0x20108, "BootOS");
-		markJump(program, start, end, 0x2010c, "InterruptHandler");
-		markJump(program, start, end, 0x21700, "InitUSBDeviceCallback");
-		markJump(program, start, end, 0x21704, "KillUSBDevice");
-		markJump(program, start, end, 0x21708, "SetUSBConfiguration");
-		markJump(program, start, end, 0x2170c, "RequestUSBData");
-		markJump(program, start, end, 0x21710, "StopReceivingUSBData");
-	}
-
-	private static void markJump(Program program, Address start, Address end, int offset, String name)
-			throws Exception {
-		Address entry = start.getNewAddress(offset);
-		if (entry.add(3).compareTo(end) > 0) {
-			return;
-		}
-		int jump = program.getMemory().getInt(entry);
-		int target = jump >>> 8;
-		if ((jump & 0xff) == 0xc3 && target >= start.getOffset() && target <= end.getOffset()) {
-			program.getSymbolTable().createLabel(entry, name, SourceType.IMPORTED);
-			program.getSymbolTable().addExternalEntryPoint(entry);
-		}
 	}
 
 	@Override
@@ -149,12 +121,21 @@ public class Ti84CeLoader extends AbstractProgramWrapperLoader {
 			if (image.offset() == 0) {
 				program.getSymbolTable().createLabel(start, "RESET_ENTRY", SourceType.IMPORTED);
 				program.getSymbolTable().addExternalEntryPoint(start);
+				markProperty(program, start, Program.CODE_MAP_NAME);
 			}
 			else {
-				markOsEntries(program, start, flash.getEnd());
+				// Boot helpers are absent from an OS update. Speculative no-return
+				// discovery misclassifies returning helpers and clears valid callers.
+				program.getOptions(Program.ANALYSIS_PROPERTIES)
+					.setBoolean("Non-Returning Functions - Discovered", false);
 			}
+			Ti84CeFirmware.markHardware(program, settings.monitor());
+			Ti84CeFirmware.markFlash(program, flash, true, settings.monitor());
 			program.getOptions(Program.PROGRAM_INFO)
-					.setString(TiCalculatorLoader.MODEL_PROPERTY, "TI-84 Plus CE");
+					.setString(TiCalculatorLoader.MODEL_PROPERTY, Ti84CeFirmware.MODEL);
+		}
+		catch (CancelledException e) {
+			throw e;
 		}
 		catch (Exception e) {
 			throw new IOException("Unable to create TI-84 Plus CE memory map", e);

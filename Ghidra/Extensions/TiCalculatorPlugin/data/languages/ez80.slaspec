@@ -1,0 +1,348 @@
+# Zilog eZ80. Instruction encodings and mode rules follow Zilog UM0077.
+define endian=little;
+define alignment=1;
+
+define space ram type=ram_space size=3 default;
+define space io type=ram_space size=3;
+define space register type=register_space size=1;
+
+define register offset=0x00 size=1 [ F A _ C B BCU E D DEU L H HLU ];
+define register offset=0x00 size=2 AF16;
+define register offset=0x03 size=2 BC16;
+define register offset=0x06 size=2 DE16;
+define register offset=0x09 size=2 HL16;
+define register offset=0x03 size=3 [ BC24 DE24 HL24 ];
+
+define register offset=0x20 size=2 AF16_;
+define register offset=0x23 size=3 [ BC24_ DE24_ HL24_ ];
+define register offset=0x30 size=1 [ IXL IXH IXU IYL IYH IYU ];
+define register offset=0x30 size=3 [ IX24 IY24 SPL PC ];
+define register offset=0x30 size=2 IX16;
+define register offset=0x33 size=2 IY16;
+define register offset=0x3c size=2 I;
+define register offset=0x40 size=1 [ MB R IEF1 IEF2 MADL IM ADLmode ];
+define register offset=0x48 size=2 SPS;
+
+define register offset=0xfc size=4 contextreg;
+# Keep ADL at bit 1 in the packed context for projects saved with version 1.0.
+# SLEIGH packs out gaps between fields, so the retired fields occupy their slots.
+define context contextreg
+	legacyPhase=(0,0) noflow
+	ADL=(1,1)
+	callerADL=(2,2) noflow
+	legacyInterrupt=(3,4) noflow
+	suffixed=(5,5) noflow
+	wide=(6,6) noflow
+	immLong=(7,7) noflow
+;
+
+@define CF "F[0,1]"
+@define NF "F[1,1]"
+@define PF "F[2,1]"
+@define HF "F[4,1]"
+@define ZF "F[6,1]"
+@define SF "F[7,1]"
+
+define token opcode (8)
+	op=(0,7)
+	group=(6,7)
+	y=(3,5)
+	z=(0,2)
+	p=(4,5)
+	pairName=(4,5)
+	q=(3,3)
+	low4=(0,3)
+	src=(0,2)
+	dst=(3,5)
+	rpS=(4,5)
+	rpL=(4,5)
+	xySrc=(0,2)
+	xyDst=(3,5)
+;
+define token byte (8)
+	u8=(0,7)
+	d8=(0,7) signed
+	negative=(7,7)
+;
+define token word (16) u16=(0,15);
+define token longword (24) u24=(0,23);
+
+attach variables [ src dst ] [ B C D E H L _ A ];
+attach variables [ rpS ] [ BC16 DE16 HL16 SPS ];
+attach variables [ rpL ] [ BC24 DE24 HL24 SPL ];
+attach names [ pairName ] [ BC DE HL SP ];
+attach variables [ xySrc xyDst ] [ B C D E _ _ _ A ];
+
+define pcodeop haltCPU;
+define pcodeop sleepCPU;
+
+macro shortAddress(address, low) {
+	address = (zext(MB) << 16) | zext(low);
+}
+
+macro readShortWord(value, low) {
+	local next:2 = low + 1;
+	local address:3;
+	shortAddress(address, low);
+	local lo:1 = *:1 address;
+	shortAddress(address, next);
+	local hi:1 = *:1 address;
+	value = (zext(hi) << 8) | zext(lo);
+}
+
+macro writeShortWord(low, value) {
+	local data:2 = value;
+	local next:2 = low + 1;
+	local address:3;
+	shortAddress(address, low);
+	*:1 address = data:1;
+	shortAddress(address, next);
+	*:1 address = data(1);
+}
+
+macro pushShort(value) {
+	SPS = SPS - 2;
+	writeShortWord(SPS, value);
+}
+
+macro popShort(value) {
+	readShortWord(value, SPS);
+	SPS = SPS + 2;
+}
+
+macro pushLong(value) {
+	SPL = SPL - 3;
+	*:3 SPL = value;
+}
+
+macro popLong(value) {
+	value = *:3 SPL;
+	SPL = SPL + 3;
+}
+
+macro pushLongByte(value) {
+	SPL = SPL - 1;
+	*:1 SPL = value;
+}
+
+macro resultFlags(value) {
+	$(ZF) = (value == 0);
+	$(SF) = (value s< 0);
+}
+
+macro parity(value) {
+	local folded:1 = value ^ (value >> 4);
+	folded = folded ^ (folded >> 2);
+	folded = folded ^ (folded >> 1);
+	$(PF) = (folded & 1) == 0;
+}
+
+macro logicFlags(value, half) {
+	resultFlags(value);
+	parity(value);
+	$(HF) = half;
+	$(NF) = 0;
+	$(CF) = 0;
+}
+
+macro addByte(value, carryIn) {
+	local left:1 = A;
+	local right:1 = value;
+	local c:1 = carryIn;
+	local sum:2 = zext(left) + zext(right) + zext(c);
+	local result:1 = sum:1;
+	resultFlags(result);
+	$(HF) = ((left ^ right ^ result) & 0x10) != 0;
+	$(PF) = ((~(left ^ right) & (left ^ result)) & 0x80) != 0;
+	$(NF) = 0;
+	$(CF) = sum > 0xff;
+	A = result;
+}
+
+macro subByte(value, carryIn, result) {
+	local left:1 = A;
+	local right:1 = value;
+	local c:1 = carryIn;
+	local diff:2 = zext(left) - zext(right) - zext(c);
+	local out:1 = diff:1;
+	resultFlags(out);
+	$(HF) = ((left ^ right ^ out) & 0x10) != 0;
+	$(PF) = (((left ^ right) & (left ^ out)) & 0x80) != 0;
+	$(NF) = 1;
+	$(CF) = diff > 0xff;
+	result = out;
+}
+
+macro incByte(reg) {
+	local old:1 = reg;
+	local result:1 = old + 1;
+	resultFlags(result);
+	$(HF) = (old & 0xf) == 0xf;
+	$(PF) = old == 0x7f;
+	$(NF) = 0;
+	reg = result;
+}
+
+macro decByte(reg) {
+	local old:1 = reg;
+	local result:1 = old - 1;
+	resultFlags(result);
+	$(HF) = (old & 0xf) == 0;
+	$(PF) = old == 0x80;
+	$(NF) = 1;
+	reg = result;
+}
+
+# Half-carry for word arithmetic comes from the carry across bit 11.
+macro addWord(dest, value) {
+	local left = dest;
+	local right = value;
+	local result = left + right;
+	$(HF) = ((left ^ right ^ result) & 0x1000) != 0;
+	$(CF) = carry(left, right);
+	$(NF) = 0;
+	dest = result;
+}
+macro adcWord(dest, value) {
+	local left = dest;
+	local right = value;
+	local c = zext($(CF));
+	local sum = left + right;
+	local result = sum + c;
+	resultFlags(result);
+	$(HF) = ((left ^ right ^ result) & 0x1000) != 0;
+	$(PF) = ((left ^ right) s>= 0) && ((left ^ result) s< 0);
+	$(CF) = carry(left, right) || carry(sum, c);
+	$(NF) = 0;
+	dest = result;
+}
+macro sbcWord(dest, value) {
+	local left = dest;
+	local right = value;
+	local c = zext($(CF));
+	local diff = left - right;
+	local result = diff - c;
+	resultFlags(result);
+	$(HF) = ((left ^ right ^ result) & 0x1000) != 0;
+	$(PF) = ((left ^ right) s< 0) && ((left ^ result) s< 0);
+	$(CF) = (left < right) || (diff < c);
+	$(NF) = 1;
+	dest = result;
+}
+
+Suffix: is suffixed=0 {}
+Suffix: ".SIS" is suffixed=1 & wide=0 & immLong=0 {}
+Suffix: ".LIS" is suffixed=1 & wide=1 & immLong=0 {}
+Suffix: ".SIL" is suffixed=1 & wide=0 & immLong=1 {}
+Suffix: ".LIL" is suffixed=1 & wide=1 & immLong=1 {}
+
+Cond: "NZ" is y=0 { local take:1 = !$(ZF); export take; }
+Cond: "Z"  is y=1 { local take:1 = $(ZF); export take; }
+Cond: "NC" is y=2 { local take:1 = !$(CF); export take; }
+Cond: "C"  is y=3 { local take:1 = $(CF); export take; }
+Cond: "PO" is y=4 { local take:1 = !$(PF); export take; }
+Cond: "PE" is y=5 { local take:1 = $(PF); export take; }
+Cond: "P"  is y=6 { local take:1 = !$(SF); export take; }
+Cond: "M"  is y=7 { local take:1 = $(SF); export take; }
+
+RelCond: "NZ" is y=4 { local take:1 = !$(ZF); export take; }
+RelCond: "Z"  is y=5 { local take:1 = $(ZF); export take; }
+RelCond: "NC" is y=6 { local take:1 = !$(CF); export take; }
+RelCond: "C"  is y=7 { local take:1 = $(CF); export take; }
+
+ImmWord: u16 is immLong=0 & u16 { export *[const]:3 u16; }
+ImmWord: u24 is immLong=1 & u24 { export *[const]:3 u24; }
+
+Abs8: "("^ImmWord^")" is wide=0 & ImmWord {
+	local low:2 = ImmWord:2;
+	local address:3;
+	shortAddress(address, low);
+	export *:1 address;
+}
+Abs8: "("^ImmWord^")" is wide=1 & ImmWord { export *:1 ImmWord; }
+
+Hl8: "(HL)" is wide=0 { local address:3; shortAddress(address, HL16); export *:1 address; }
+Hl8: "(HL)" is wide=1 { export *:1 HL24; }
+Bc8: "(BC)" is wide=0 { local address:3; shortAddress(address, BC16); export *:1 address; }
+Bc8: "(BC)" is wide=1 { export *:1 BC24; }
+De8: "(DE)" is wide=0 { local address:3; shortAddress(address, DE16); export *:1 address; }
+De8: "(DE)" is wide=1 { export *:1 DE24; }
+
+IxDisp: "IX+"^d8 is wide=0 & d8 { local low:2 = IX16 + d8; local value:3 = zext(low); export value; }
+IxDisp: "IX-"^m is wide=0 & d8 & negative=1 [ m=-d8; ] {
+	local low:2 = IX16 + d8;
+	local value:3 = zext(low);
+	export value;
+}
+IxDisp: "IX+"^d8 is wide=1 & d8 { local value:3 = IX24 + d8; export value; }
+IxDisp: "IX-"^m is wide=1 & d8 & negative=1 [ m=-d8; ] { local value:3 = IX24 + d8; export value; }
+IyDisp: "IY+"^d8 is wide=0 & d8 { local low:2 = IY16 + d8; local value:3 = zext(low); export value; }
+IyDisp: "IY-"^m is wide=0 & d8 & negative=1 [ m=-d8; ] {
+	local low:2 = IY16 + d8;
+	local value:3 = zext(low);
+	export value;
+}
+IyDisp: "IY+"^d8 is wide=1 & d8 { local value:3 = IY24 + d8; export value; }
+IyDisp: "IY-"^m is wide=1 & d8 & negative=1 [ m=-d8; ] { local value:3 = IY24 + d8; export value; }
+
+Ix8: "("^IxDisp^")" is wide=0 & IxDisp {
+	local low:2 = IxDisp:2;
+	local address:3;
+	shortAddress(address, low);
+	export *:1 address;
+}
+Ix8: "("^IxDisp^")" is wide=1 & IxDisp { export *:1 IxDisp; }
+Iy8: "("^IyDisp^")" is wide=0 & IyDisp {
+	local low:2 = IyDisp:2;
+	local address:3;
+	shortAddress(address, low);
+	export *:1 address;
+}
+Iy8: "("^IyDisp^")" is wide=1 & IyDisp { export *:1 IyDisp; }
+
+RegHL: src is src { export src; }
+RegHL: Hl8 is z=6 & Hl8 { export Hl8; }
+
+DdByte: Ix8 is z=6; Ix8 { export Ix8; }
+DdByte: IXH is z=4 & IXH { export IXH; }
+DdByte: IXL is z=5 & IXL { export IXL; }
+FdByte: Iy8 is z=6; Iy8 { export Iy8; }
+FdByte: IYH is z=4 & IYH { export IYH; }
+FdByte: IYL is z=5 & IYL { export IYL; }
+
+@include "ez80-byte.sinc"
+@include "ez80-flow.sinc"
+@include "ez80-cb.sinc"
+
+@define WIDTH "2"
+@define LONG "0"
+@define RP "rpS"
+@define SP "SPS"
+@define PUSH "pushShort"
+@define POP "popShort"
+@include "ez80-word.sinc"
+@include "ez80-block.sinc"
+@undef WIDTH
+@undef LONG
+@undef RP
+@undef SP
+@undef PUSH
+@undef POP
+
+@define WIDTH "3"
+@define LONG "1"
+@define RP "rpL"
+@define SP "SPL"
+@define PUSH "pushLong"
+@define POP "popLong"
+@include "ez80-word.sinc"
+@include "ez80-block.sinc"
+
+# Effective instruction widths are local to the nested constructor. Only a
+# persistent control transfer commits ADL to the destination.
+:^insn is op=0x40; insn [ callerADL=ADL; suffixed=1; wide=0; immLong=0; ] { build insn; }
+:^insn is op=0x49; insn [ callerADL=ADL; suffixed=1; wide=1; immLong=0; ] { build insn; }
+:^insn is op=0x52; insn [ callerADL=ADL; suffixed=1; wide=0; immLong=1; ] { build insn; }
+:^insn is op=0x5b; insn [ callerADL=ADL; suffixed=1; wide=1; immLong=1; ] { build insn; }
+:^insn is ADL=0 & insn [ callerADL=ADL; suffixed=0; wide=0; immLong=0; ] { build insn; }
+:^insn is ADL=1 & insn [ callerADL=ADL; suffixed=0; wide=1; immLong=1; ] { build insn; }

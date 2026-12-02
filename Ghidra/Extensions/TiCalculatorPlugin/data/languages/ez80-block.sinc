@@ -1,0 +1,323 @@
+# Instantiated at each effective width with the same register selection
+# as word operations. Repeated instructions branch to their own prefix.
+@if LONG == "0"
+@define BC "BC16"
+@define DE "DE16"
+@define HL "HL16"
+@define STORE "blockStoreShort"
+@define MOVE "blockMove2"
+@define COMPARE "blockCompare2"
+@define INPUT "blockInput2"
+@define OUTPUT "blockOutput2"
+macro blockStoreShort(value) {
+	local address:3;
+	shortAddress(address, DE16);
+	*:1 address = value;
+}
+@endif
+@if LONG == "1"
+@define BC "BC24"
+@define DE "DE24"
+@define HL "HL24"
+@define STORE "blockStoreLong"
+@define MOVE "blockMove3"
+@define COMPARE "blockCompare3"
+@define INPUT "blockInput3"
+@define OUTPUT "blockOutput3"
+macro blockStoreLong(value) {
+	*:1 DE24 = value;
+}
+@endif
+
+macro $(MOVE)(source, delta) {
+	local value:1 = source;
+	$(STORE)(value);
+	$(HL) = $(HL) + delta;
+	$(DE) = $(DE) + delta;
+	$(BC) = $(BC) - 1;
+	$(HF) = 0;
+	$(PF) = $(BC) != 0;
+	$(NF) = 0;
+}
+
+macro $(COMPARE)(source, delta) {
+	local value:1 = source;
+	local result:1 = A - value;
+	$(HL) = $(HL) + delta;
+	$(BC) = $(BC) - 1;
+	resultFlags(result);
+	$(HF) = ((A ^ value ^ result) & 0x10) != 0;
+	$(PF) = $(BC) != 0;
+	$(NF) = 1;
+}
+
+macro $(INPUT)(dest, port, delta, value) {
+	local address:3 = zext(port);
+	value = *[io]:1 address;
+	dest = value;
+	$(HL) = $(HL) + delta;
+	$(NF) = value >> 7;
+}
+
+macro $(OUTPUT)(source, port, delta, value) {
+	local address:3 = zext(port);
+	value = source;
+	*[io]:1 address = value;
+	$(HL) = $(HL) + delta;
+	$(NF) = value >> 7;
+}
+
+@if LONG == "0"
+macro decBlockByte() {
+	B = B - 1;
+	$(ZF) = B == 0;
+}
+macro decBlockByteWithFlags() {
+	local old:1 = B;
+	B = old - 1;
+	resultFlags(B);
+	$(HF) = (old & 0xf) == 0;
+	$(CF) = 0;
+}
+
+@endif
+
+with insn: wide=$(LONG) {
+:"LDI"^Suffix is Suffix & op=0xed; op=0xa0 & Hl8 { $(MOVE)(Hl8, 1); }
+:"LDD"^Suffix is Suffix & op=0xed; op=0xa8 & Hl8 { $(MOVE)(Hl8, -1); }
+:"LDIR"^Suffix is Suffix & op=0xed; op=0xb0 & Hl8 {
+	$(MOVE)(Hl8, 1);
+	if ($(BC) != 0) goto inst_start;
+}
+:"LDDR"^Suffix is Suffix & op=0xed; op=0xb8 & Hl8 {
+	$(MOVE)(Hl8, -1);
+	if ($(BC) != 0) goto inst_start;
+}
+:"CPI"^Suffix is Suffix & op=0xed; op=0xa1 & Hl8 { $(COMPARE)(Hl8, 1); }
+:"CPD"^Suffix is Suffix & op=0xed; op=0xa9 & Hl8 { $(COMPARE)(Hl8, -1); }
+:"CPIR"^Suffix is Suffix & op=0xed; op=0xb1 & Hl8 {
+	$(COMPARE)(Hl8, 1);
+	if (!$(ZF) && $(BC) != 0) goto inst_start;
+}
+:"CPDR"^Suffix is Suffix & op=0xed; op=0xb9 & Hl8 {
+	$(COMPARE)(Hl8, -1);
+	if (!$(ZF) && $(BC) != 0) goto inst_start;
+}
+
+:"INI"^Suffix is Suffix & op=0xed; op=0xa2 & Hl8 {
+	local value:1;
+	$(INPUT)(Hl8, BC16, 1, value);
+	decBlockByte();
+}
+
+:"INIR"^Suffix is Suffix & op=0xed; op=0xb2 & Hl8 {
+	local value:1;
+	$(INPUT)(Hl8, BC16, 1, value);
+	decBlockByte();
+	if (!$(ZF)) goto inst_start;
+}
+
+:"INIM"^Suffix is Suffix & op=0xed; op=0x82 & Hl8 {
+	local value:1;
+	$(INPUT)(Hl8, C, 1, value);
+	C = C + 1;
+	decBlockByteWithFlags();
+}
+
+:"INIMR"^Suffix is Suffix & op=0xed; op=0x92 & Hl8 {
+	local value:1;
+	$(INPUT)(Hl8, C, 1, value);
+	C = C + 1;
+	decBlockByte();
+	if (!$(ZF)) goto inst_start;
+}
+
+:"INI2"^Suffix is Suffix & op=0xed; op=0x84 & Hl8 {
+	local value:1;
+	$(INPUT)(Hl8, BC16, 1, value);
+	C = C + 1;
+	decBlockByte();
+}
+
+:"INI2R"^Suffix is Suffix & op=0xed; op=0x94 & Hl8 {
+	local value:1;
+	$(INPUT)(Hl8, DE16, 1, value);
+	$(DE) = $(DE) + 1;
+	$(BC) = $(BC) - 1;
+	$(ZF) = $(BC) == 0;
+	if (!$(ZF)) goto inst_start;
+}
+
+:"INIRX"^Suffix is Suffix & op=0xed; op=0xc2 & Hl8 {
+	local value:1;
+	$(INPUT)(Hl8, DE16, 1, value);
+	$(BC) = $(BC) - 1;
+	$(ZF) = $(BC) == 0;
+	if (!$(ZF)) goto inst_start;
+}
+
+:"OUTI"^Suffix is Suffix & op=0xed; op=0xa3 & Hl8 {
+	local value:1;
+	$(OUTPUT)(Hl8, BC16, 1, value);
+	decBlockByte();
+}
+
+:"OTIR"^Suffix is Suffix & op=0xed; op=0xb3 & Hl8 {
+	local value:1;
+	$(OUTPUT)(Hl8, BC16, 1, value);
+	decBlockByte();
+	if (!$(ZF)) goto inst_start;
+}
+
+:"OTIM"^Suffix is Suffix & op=0xed; op=0x83 & Hl8 {
+	local value:1;
+	$(OUTPUT)(Hl8, C, 1, value);
+	C = C + 1;
+	decBlockByteWithFlags();
+}
+
+:"OTIMR"^Suffix is Suffix & op=0xed; op=0x93 & Hl8 {
+	local value:1;
+	$(OUTPUT)(Hl8, C, 1, value);
+	C = C + 1;
+	decBlockByteWithFlags();
+	if (!$(ZF)) goto inst_start;
+}
+
+:"OUTI2"^Suffix is Suffix & op=0xed; op=0xa4 & Hl8 {
+	local value:1;
+	$(OUTPUT)(Hl8, BC16, 1, value);
+	C = C + 1;
+	decBlockByte();
+}
+
+:"OTI2R"^Suffix is Suffix & op=0xed; op=0xb4 & Hl8 {
+	local value:1;
+	$(OUTPUT)(Hl8, DE16, 1, value);
+	$(DE) = $(DE) + 1;
+	$(BC) = $(BC) - 1;
+	$(ZF) = $(BC) == 0;
+	if (!$(ZF)) goto inst_start;
+}
+
+:"OTIRX"^Suffix is Suffix & op=0xed; op=0xc3 & Hl8 {
+	local value:1;
+	$(OUTPUT)(Hl8, DE16, 1, value);
+	$(BC) = $(BC) - 1;
+	$(ZF) = $(BC) == 0;
+	if (!$(ZF)) goto inst_start;
+}
+
+:"IND"^Suffix is Suffix & op=0xed; op=0xaa & Hl8 {
+	local value:1;
+	$(INPUT)(Hl8, BC16, -1, value);
+	decBlockByte();
+}
+
+:"INDR"^Suffix is Suffix & op=0xed; op=0xba & Hl8 {
+	local value:1;
+	$(INPUT)(Hl8, BC16, -1, value);
+	decBlockByte();
+	if (!$(ZF)) goto inst_start;
+}
+
+:"INDM"^Suffix is Suffix & op=0xed; op=0x8a & Hl8 {
+	local value:1;
+	$(INPUT)(Hl8, C, -1, value);
+	C = C + -1;
+	decBlockByteWithFlags();
+}
+
+:"INDMR"^Suffix is Suffix & op=0xed; op=0x9a & Hl8 {
+	local value:1;
+	$(INPUT)(Hl8, C, -1, value);
+	C = C + -1;
+	decBlockByte();
+	if (!$(ZF)) goto inst_start;
+}
+
+:"IND2"^Suffix is Suffix & op=0xed; op=0x8c & Hl8 {
+	local value:1;
+	$(INPUT)(Hl8, BC16, -1, value);
+	C = C + -1;
+	decBlockByte();
+}
+
+:"IND2R"^Suffix is Suffix & op=0xed; op=0x9c & Hl8 {
+	local value:1;
+	$(INPUT)(Hl8, DE16, -1, value);
+	$(DE) = $(DE) + -1;
+	$(BC) = $(BC) - 1;
+	$(ZF) = $(BC) == 0;
+	if (!$(ZF)) goto inst_start;
+}
+
+:"INDRX"^Suffix is Suffix & op=0xed; op=0xca & Hl8 {
+	local value:1;
+	$(INPUT)(Hl8, DE16, -1, value);
+	$(BC) = $(BC) - 1;
+	$(ZF) = $(BC) == 0;
+	if (!$(ZF)) goto inst_start;
+}
+
+:"OUTD"^Suffix is Suffix & op=0xed; op=0xab & Hl8 {
+	local value:1;
+	$(OUTPUT)(Hl8, BC16, -1, value);
+	decBlockByte();
+}
+
+:"OTDR"^Suffix is Suffix & op=0xed; op=0xbb & Hl8 {
+	local value:1;
+	$(OUTPUT)(Hl8, BC16, -1, value);
+	decBlockByte();
+	if (!$(ZF)) goto inst_start;
+}
+
+:"OTDM"^Suffix is Suffix & op=0xed; op=0x8b & Hl8 {
+	local value:1;
+	$(OUTPUT)(Hl8, C, -1, value);
+	C = C + -1;
+	decBlockByteWithFlags();
+}
+
+:"OTDMR"^Suffix is Suffix & op=0xed; op=0x9b & Hl8 {
+	local value:1;
+	$(OUTPUT)(Hl8, C, -1, value);
+	C = C + -1;
+	decBlockByteWithFlags();
+	if (!$(ZF)) goto inst_start;
+}
+
+:"OUTD2"^Suffix is Suffix & op=0xed; op=0xac & Hl8 {
+	local value:1;
+	$(OUTPUT)(Hl8, BC16, -1, value);
+	C = C + -1;
+	decBlockByte();
+}
+
+:"OTD2R"^Suffix is Suffix & op=0xed; op=0xbc & Hl8 {
+	local value:1;
+	$(OUTPUT)(Hl8, DE16, -1, value);
+	$(DE) = $(DE) + -1;
+	$(BC) = $(BC) - 1;
+	$(ZF) = $(BC) == 0;
+	if (!$(ZF)) goto inst_start;
+}
+
+:"OTDRX"^Suffix is Suffix & op=0xed; op=0xcb & Hl8 {
+	local value:1;
+	$(OUTPUT)(Hl8, DE16, -1, value);
+	$(BC) = $(BC) - 1;
+	$(ZF) = $(BC) == 0;
+	if (!$(ZF)) goto inst_start;
+}
+}
+
+@undef BC
+@undef DE
+@undef HL
+@undef STORE
+@undef MOVE
+@undef COMPARE
+@undef INPUT
+@undef OUTPUT

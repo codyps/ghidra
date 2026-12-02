@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<language_definitions>
+  <language processor="ez80" endian="little" size="24" variant="default"
+            version="1.1" slafile="ez80.sla" processorspec="ez80.pspec"
+            id="ez80:LE:24:default">
+    <description>Zilog eZ80 (Z80 and ADL modes)</description>
+    <compiler name="Default (ADL)" spec="ez80.cspec" id="default"/>
+  </language>
+</language_definitions>

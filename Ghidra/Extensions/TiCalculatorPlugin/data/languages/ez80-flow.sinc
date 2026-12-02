@@ -1,0 +1,224 @@
+# Short code already executes in the MB bank, so its direct short targets
+# inherit the upper byte of the current instruction address. A transfer from
+# ADL to short mode must instead use the runtime MB register.
+RelTarget: target is ADL=0 & d8 [ target=(inst_start & 0xff0000) | ((inst_next+d8) & 0xffff); ] {
+	export *:1 target;
+}
+RelTarget: target is ADL=1 & d8 [ target=(inst_next+d8) & 0xffffff; ] { export *:1 target; }
+
+ShortTarget: target is u16 [ target=(inst_start & 0xff0000) | u16; ] { export *:1 target; }
+LongTarget: u24 is u24 { export *:1 u24; }
+BankTarget: u16 is u16 {
+	local address:3;
+	local low:2 = u16;
+	shortAddress(address, low);
+	export address;
+}
+
+insn: "JR"^Suffix RelTarget is Suffix & op=0x18; RelTarget { goto RelTarget; }
+insn: "JR"^Suffix RelCond,RelTarget is Suffix & group=0 & z=0 & y>=4 & RelCond; RelTarget {
+	if (RelCond) goto RelTarget;
+}
+insn: "DJNZ"^Suffix RelTarget is Suffix & op=0x10; RelTarget { B = B - 1; if (B != 0) goto RelTarget; }
+
+insn: "JP"^Suffix LongTarget is Suffix & wide=1 & immLong=1 & op=0xc3; LongTarget
+	[ ADL=1; globalset(LongTarget, ADL); ] { ADLmode = 1; goto LongTarget; }
+insn: "JP"^Suffix Cond,LongTarget is Suffix & wide=1 & immLong=1 & group=3 & z=2 & Cond; LongTarget
+	[ ADL=1; globalset(LongTarget, ADL); ] { if (!Cond) goto inst_next; ADLmode = 1; goto LongTarget; }
+insn: "JP"^Suffix ShortTarget is Suffix & ADL=0 & wide=0 & immLong=0 & op=0xc3; ShortTarget
+	[ ADL=0; globalset(ShortTarget, ADL); ] { ADLmode = 0; goto ShortTarget; }
+insn: "JP"^Suffix Cond,ShortTarget is Suffix & ADL=0 & wide=0 & immLong=0 & group=3 & z=2 & Cond; ShortTarget
+	[ ADL=0; globalset(ShortTarget, ADL); ] { if (!Cond) goto inst_next; ADLmode = 0; goto ShortTarget; }
+insn: "JP"^Suffix BankTarget is Suffix & ADL=1 & wide=0 & immLong=0 & op=0xc3; BankTarget {
+	ADLmode = 0;
+	goto [BankTarget];
+}
+insn: "JP"^Suffix Cond,BankTarget is Suffix & ADL=1 & wide=0 & immLong=0 & group=3 & z=2 & Cond; BankTarget {
+	if (!Cond) goto inst_next;
+	ADLmode = 0;
+	goto [BankTarget];
+}
+
+# A suffixed CALL places a mode byte on SPL and puts the low PC word on the
+# destination stack. The upper PC byte of an ADL caller always lives on SPL.
+CallFrame: is suffixed=0 & callerADL=0 { pushShort(&:2 inst_next); }
+CallFrame: is suffixed=0 & callerADL=1 { pushLong(&:3 inst_next); }
+CallFrame: is suffixed=1 & callerADL=0 & immLong=0 {
+	pushShort(&:2 inst_next);
+	pushLongByte((MADL & 1:1) << 1);
+}
+CallFrame: is suffixed=1 & callerADL=0 & immLong=1 {
+	local low:2 = &:2 inst_next;
+	pushLongByte(low[8,8]);
+	pushLongByte(low:1);
+	pushLongByte((MADL & 1:1) << 1);
+}
+CallFrame: is suffixed=1 & callerADL=1 & immLong=0 {
+	local next:3 = &:3 inst_next;
+	pushLongByte(next[16,8]);
+	pushLongByte(((MADL & 1:1) << 1) | 1);
+	pushShort(next:2);
+}
+CallFrame: is suffixed=1 & callerADL=1 & immLong=1 {
+	pushLong(&:3 inst_next);
+	pushLongByte(((MADL & 1:1) << 1) | 1);
+}
+
+insn: "CALL"^Suffix LongTarget is Suffix & CallFrame & immLong=1 & op=0xcd; LongTarget
+	[ ADL=1; globalset(LongTarget, ADL); ] { build CallFrame; ADLmode = 1; call LongTarget; }
+insn: "CALL"^Suffix Cond,LongTarget is Suffix & CallFrame & immLong=1 & group=3 & z=4 & Cond; LongTarget
+	[ ADL=1; globalset(LongTarget, ADL); ] {
+	if (!Cond) goto inst_next;
+	build CallFrame;
+	ADLmode = 1;
+	call LongTarget;
+}
+insn: "CALL"^Suffix ShortTarget is Suffix & CallFrame & ADL=0 & immLong=0 & op=0xcd; ShortTarget
+	[ ADL=0; globalset(ShortTarget, ADL); ] { build CallFrame; ADLmode = 0; call ShortTarget; }
+insn: "CALL"^Suffix Cond,ShortTarget is Suffix & CallFrame & ADL=0 & immLong=0 & group=3 & z=4 & Cond; ShortTarget
+	[ ADL=0; globalset(ShortTarget, ADL); ] {
+	if (!Cond) goto inst_next;
+	build CallFrame;
+	ADLmode = 0;
+	call ShortTarget;
+}
+insn: "CALL"^Suffix BankTarget is Suffix & CallFrame & ADL=1 & immLong=0 & op=0xcd; BankTarget {
+	build CallFrame;
+	ADLmode = 0;
+	call [BankTarget];
+}
+insn: "CALL"^Suffix Cond,BankTarget is Suffix & CallFrame & ADL=1 & immLong=0 & group=3 & z=4 & Cond; BankTarget {
+	if (!Cond) goto inst_next;
+	build CallFrame;
+	ADLmode = 0;
+	call [BankTarget];
+}
+
+RstShort: target is y [ target=(inst_start & 0xff0000) | (y << 3); ] { export *:1 target; }
+RstLong: target is y [ target=y << 3; ] { export *:1 target; }
+RstBank: vector is y [ vector=y << 3; ] {
+	local low:2 = vector;
+	local address:3;
+	shortAddress(address, low);
+	export address;
+}
+
+RstFrame: is suffixed=0 & callerADL=0 { pushShort(&:2 inst_next); }
+RstFrame: is suffixed=0 & callerADL=1 { pushLong(&:3 inst_next); }
+RstFrame: is suffixed=1 & callerADL=0 & wide=0 {
+	pushShort(&:2 inst_next);
+	pushLongByte((MADL & 1:1) << 1);
+}
+RstFrame: is suffixed=1 & callerADL=0 & wide=1 {
+	local next:2 = &:2 inst_next;
+	pushLongByte(next[8,8]);
+	pushLongByte(next:1);
+	pushLongByte((MADL & 1:1) << 1);
+}
+RstFrame: is suffixed=1 & callerADL=1 & wide=0 {
+	local next:3 = &:3 inst_next;
+	pushLongByte(next[16,8]);
+	pushLongByte(((MADL & 1:1) << 1) | 1);
+	pushShort(next:2);
+}
+RstFrame: is suffixed=1 & callerADL=1 & wide=1 {
+	pushLong(&:3 inst_next);
+	pushLongByte(((MADL & 1:1) << 1) | 1);
+}
+
+insn: "RST"^Suffix RstShort is Suffix & RstFrame & ADL=0 & wide=0 & group=3 & z=7 & RstShort
+	[ ADL=0; globalset(RstShort, ADL); ] { build RstFrame; ADLmode = 0; call RstShort; }
+insn: "RST"^Suffix RstLong is Suffix & RstFrame & wide=1 & group=3 & z=7 & RstLong
+	[ ADL=1; globalset(RstLong, ADL); ] { build RstFrame; ADLmode = 1; call RstLong; }
+insn: "RST"^Suffix RstBank is Suffix & RstFrame & ADL=1 & wide=0 & group=3 & z=7 & RstBank {
+	build RstFrame;
+	ADLmode = 0;
+	call [RstBank];
+}
+
+ReturnPC: is suffixed=0 & ADL=0 {
+	local low:2;
+	popShort(low);
+	local address:3;
+	shortAddress(address, low);
+	export address;
+}
+ReturnPC: is suffixed=0 & ADL=1 {
+	local address:3;
+	popLong(address);
+	export address;
+}
+
+macro popMixedAddress(low, address) {
+	shortAddress(address, low);
+	if (ADLmode == 0) goto <done>;
+	local upper:1 = *:1 SPL;
+	SPL = SPL + 1;
+	address = (zext(upper) << 16) | zext(low);
+	<done>
+}
+
+ReturnPC: is suffixed=1 & ADL=0 {
+	local mode:1 = *:1 SPL;
+	SPL = SPL + 1;
+	ADLmode = mode & 1;
+	local low:2;
+	popShort(low);
+	local address:3;
+	popMixedAddress(low, address);
+	export address;
+}
+ReturnPC: is suffixed=1 & ADL=1 {
+	local mode:1 = *:1 SPL;
+	SPL = SPL + 1;
+	ADLmode = mode & 1;
+	local low:2 = *:2 SPL;
+	SPL = SPL + 2;
+	local address:3;
+	popMixedAddress(low, address);
+	export address;
+}
+
+insn: "RET"^Suffix is Suffix & op=0xc9 & ReturnPC { PC = ReturnPC; return [PC]; }
+insn: "RET"^Suffix Cond is Suffix & group=3 & z=0 & Cond & ReturnPC {
+	if (!Cond) goto inst_next;
+	build ReturnPC;
+	PC = ReturnPC;
+	return [PC];
+}
+insn: "RETI"^Suffix is Suffix & op=0xed; op=0x4d & ReturnPC { IEF1 = IEF2; PC = ReturnPC; return [PC]; }
+insn: "RETN"^Suffix is Suffix & op=0xed; op=0x45 & ReturnPC { IEF1 = IEF2; PC = ReturnPC; return [PC]; }
+
+insn: "JP"^Suffix "(HL)" is Suffix & wide=0 & op=0xe9 {
+	local address:3;
+	shortAddress(address, HL16);
+	ADLmode = 0;
+	goto [address];
+}
+insn: "JP"^Suffix "(IX)" is Suffix & wide=0 & op=0xdd; op=0xe9 {
+	local address:3;
+	shortAddress(address, IX16);
+	ADLmode = 0;
+	goto [address];
+}
+insn: "JP"^Suffix "(IY)" is Suffix & wide=0 & op=0xfd; op=0xe9 {
+	local address:3;
+	shortAddress(address, IY16);
+	ADLmode = 0;
+	goto [address];
+}
+insn: "JP"^Suffix "(HL)" is Suffix & wide=1 & op=0xe9 { ADLmode = 1; goto [HL24]; }
+insn: "JP"^Suffix "(IX)" is Suffix & wide=1 & op=0xdd; op=0xe9 { ADLmode = 1; goto [IX24]; }
+insn: "JP"^Suffix "(IY)" is Suffix & wide=1 & op=0xfd; op=0xe9 { ADLmode = 1; goto [IY24]; }
+
+insn: "PUSH"^Suffix "AF" is Suffix & wide=0 & op=0xf5 { pushShort(AF16); }
+insn: "POP"^Suffix "AF" is Suffix & wide=0 & op=0xf1 { popShort(AF16); }
+insn: "PUSH"^Suffix "AF" is Suffix & wide=1 & op=0xf5 {
+	local value:3 = zext(AF16);
+	pushLong(value);
+}
+insn: "POP"^Suffix "AF" is Suffix & wide=1 & op=0xf1 {
+	local value:3;
+	popLong(value);
+	AF16 = value:2;
+}

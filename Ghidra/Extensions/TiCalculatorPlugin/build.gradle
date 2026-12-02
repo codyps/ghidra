@@ -17,6 +17,7 @@ apply from: "$rootProject.projectDir/gradle/distributableGhidraExtension.gradle"
 apply from: "$rootProject.projectDir/gradle/javaProject.gradle"
 apply from: "$rootProject.projectDir/gradle/javaTestProject.gradle"
 apply from: "$rootProject.projectDir/gradle/helpProject.gradle"
+apply from: "$rootProject.projectDir/gradle/processorProject.gradle"
 apply plugin: 'eclipse'
 eclipse.project.name = 'TI Calculator Plugin'
 
@@ -25,9 +26,11 @@ dependencies {
 	api project(':Base')
 }
 
-// Users install the optional upstream processor locally with install-ce-language.sh.
 tasks.named('zipExtensions') {
-	exclude '**/data/languages/ez80/**', '**/data/languages/.ce-install.*/**', '**/.gitignore'
+	dependsOn 'sleighCompile'
+	// Exclude old downloads from source checkouts and transient compiler locks.
+	exclude '**/data/languages/ez80/**', '**/data/languages/.ce-install.*/**',
+		'**/*.sla.lock', '**/.gitignore'
 }
 
 // This extension's regression/corpus tasks must fail the build on test failure.
@@ -39,6 +42,7 @@ tasks.withType(Test).configureEach {
 // destination environment changed. Do not report Gradle's cached result as a
 // newly generated ROM audit.
 tasks.named('integrationTest') {
+	dependsOn 'sleighCompile'
 	if (System.getenv('TI84CE_OS_585')) {
 		inputs.file(System.getenv('TI84CE_OS_585'))
 	}

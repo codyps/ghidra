@@ -1,0 +1,278 @@
+# Base byte operands occupy the same opcode token as their register selection.
+insn: "LD"^Suffix dst,src is Suffix & group=1 & y!=6 & z!=6 & dst & src & op!=0x40 & op!=0x49 & op!=0x52 & op!=0x5b {
+	dst = src;
+}
+insn: "LD"^Suffix dst,u8 is Suffix & group=0 & z=6 & dst; u8 { dst = u8; }
+insn: "LD"^Suffix dst,Hl8 is Suffix & group=1 & y!=6 & z=6 & dst & Hl8 { dst = Hl8; }
+insn: "LD"^Suffix Hl8,src is Suffix & group=1 & y=6 & z!=6 & src & Hl8 { Hl8 = src; }
+insn: "LD"^Suffix Hl8,u8 is Suffix & op=0x36 & Hl8; u8 { Hl8 = u8; }
+insn: "LD"^Suffix A,Bc8 is A & Suffix & op=0x0a & Bc8 { A = Bc8; }
+insn: "LD"^Suffix A,De8 is A & Suffix & op=0x1a & De8 { A = De8; }
+insn: "LD"^Suffix Bc8,A is A & Suffix & op=0x02 & Bc8 { Bc8 = A; }
+insn: "LD"^Suffix De8,A is A & Suffix & op=0x12 & De8 { De8 = A; }
+insn: "LD"^Suffix A,Abs8 is A & Suffix & op=0x3a; Abs8 { A = Abs8; }
+insn: "LD"^Suffix Abs8,A is A & Suffix & op=0x32; Abs8 { Abs8 = A; }
+
+insn: "LD"^Suffix A,I is A & I & Suffix & op=0xed; op=0x57 {
+	A = I[0,8];
+	resultFlags(A);
+	$(HF) = 0;
+	$(PF) = IEF2 & 1;
+	$(NF) = 0;
+}
+insn: "LD"^Suffix A,R is A & R & Suffix & op=0xed; op=0x5f {
+	A = R;
+	resultFlags(A);
+	$(HF) = 0;
+	$(PF) = IEF2 & 1;
+	$(NF) = 0;
+}
+insn: "LD"^Suffix I,A is A & I & Suffix & op=0xed; op=0x47 { I[0,8] = A; }
+insn: "LD"^Suffix R,A is A & R & Suffix & op=0xed; op=0x4f { R = A; }
+insn: "LD"^Suffix MB,A is A & MB & Suffix & ADL=1 & op=0xed; op=0x6d { MB = A; }
+insn: "LD"^Suffix MB,A is A & MB & Suffix & ADL=0 & op=0xed; op=0x6d {}
+insn: "LD"^Suffix A,MB is A & MB & Suffix & op=0xed; op=0x6e { A = MB; }
+insn: "LD"^Suffix "HL",I is I & Suffix & wide=0 & op=0xed; op=0xd7 { HL16 = I; }
+insn: "LD"^Suffix "HL",I is I & Suffix & wide=1 & op=0xed; op=0xd7 { HL24 = zext(I); }
+insn: "LD"^Suffix I,"HL" is I & Suffix & op=0xed; op=0xc7 { I = HL16; }
+
+insn: "INC"^Suffix dst is Suffix & group=0 & z=4 & dst { incByte(dst); }
+insn: "INC"^Suffix Hl8 is Suffix & op=0x34 & Hl8 { incByte(Hl8); }
+insn: "DEC"^Suffix dst is Suffix & group=0 & z=5 & dst { decByte(dst); }
+insn: "DEC"^Suffix Hl8 is Suffix & op=0x35 & Hl8 { decByte(Hl8); }
+
+insn: "NOP"^Suffix is Suffix & op=0x00 {}
+insn: "HALT"^Suffix is Suffix & op=0x76 { haltCPU(); }
+insn: "SLP"^Suffix is Suffix & op=0xed; op=0x76 { sleepCPU(); }
+insn: "DI"^Suffix is Suffix & op=0xf3 { IEF1 = 0; IEF2 = 0; }
+insn: "EI"^Suffix is Suffix & op=0xfb { IEF1 = 1; IEF2 = 1; }
+insn: "IM"^Suffix 0 is Suffix & op=0xed; op=0x46 { IM = 0; }
+insn: "IM"^Suffix 1 is Suffix & op=0xed; op=0x56 { IM = 1; }
+insn: "IM"^Suffix 2 is Suffix & op=0xed; op=0x5e { IM = 2; }
+insn: "STMIX"^Suffix is Suffix & op=0xed; op=0x7d { MADL = 1; }
+insn: "RSMIX"^Suffix is Suffix & op=0xed; op=0x7e { MADL = 0; }
+
+insn: "EX"^Suffix "AF","AF'" is Suffix & op=0x08 {
+	local old:2 = AF16;
+	AF16 = AF16_;
+	AF16_ = old;
+}
+insn: "EXX"^Suffix is Suffix & op=0xd9 {
+	local oldBC:3 = BC24;
+	local oldDE:3 = DE24;
+	local oldHL:3 = HL24;
+	BC24 = BC24_;
+	DE24 = DE24_;
+	HL24 = HL24_;
+	BC24_ = oldBC;
+	DE24_ = oldDE;
+	HL24_ = oldHL;
+}
+insn: "CPL"^Suffix is Suffix & op=0x2f { A = ~A; $(HF) = 1; $(NF) = 1; }
+insn: "SCF"^Suffix is Suffix & op=0x37 { $(CF) = 1; $(HF) = 0; $(NF) = 0; }
+insn: "CCF"^Suffix is Suffix & op=0x3f { $(HF) = $(CF); $(CF) = !$(CF); $(NF) = 0; }
+insn: "NEG"^Suffix is Suffix & op=0xed; op=0x44 {
+	local old:1 = A;
+	A = -old;
+	resultFlags(A);
+	$(PF) = old == 0x80;
+	$(HF) = (old & 0xf) != 0;
+	$(NF) = 1;
+	$(CF) = old != 0;
+}
+insn: "DAA"^Suffix is Suffix & op=0x27 {
+	local old:1 = A;
+	local correction:1 = 0;
+	local c:1 = $(CF);
+	if (c == 0 && old <= 0x99) goto <noHigh>;
+	correction = 0x60;
+	c = 1;
+	<noHigh>
+	if ($(HF) == 0 && (old & 0xf) <= 9) goto <noLow>;
+	correction = correction | 6;
+	<noLow>
+	if ($(NF) == 0) goto <add>;
+	A = old - correction;
+	goto <adjusted>;
+	<add>
+	A = old + correction;
+	<adjusted>
+	resultFlags(A);
+	parity(A);
+	$(HF) = ((A ^ old) & 0x10) != 0;
+	$(CF) = c;
+}
+
+macro rotateLeft(value, input) {
+	local bit:1 = input;
+	local old:1 = value;
+	value = (old << 1) | bit;
+	$(CF) = old >> 7;
+	$(HF) = 0;
+	$(NF) = 0;
+}
+macro rotateRight(value, input) {
+	local bit:1 = input;
+	local old:1 = value;
+	value = (old >> 1) | (bit << 7);
+	$(CF) = old & 1;
+	$(HF) = 0;
+	$(NF) = 0;
+}
+insn: "RLCA"^Suffix is Suffix & op=0x07 { rotateLeft(A, A >> 7); }
+insn: "RRCA"^Suffix is Suffix & op=0x0f { rotateRight(A, A & 1); }
+insn: "RLA"^Suffix is Suffix & op=0x17 { rotateLeft(A, $(CF)); }
+insn: "RRA"^Suffix is Suffix & op=0x1f { rotateRight(A, $(CF)); }
+insn: "RRD"^Suffix is Suffix & op=0xed; op=0x67 & Hl8 {
+	local val:1 = Hl8;
+	Hl8 = (val >> 4) | (A << 4);
+	A = (A & 0xf0) | (val & 0xf);
+	resultFlags(A);
+	parity(A);
+	$(HF) = 0;
+	$(NF) = 0;
+}
+insn: "RLD"^Suffix is Suffix & op=0xed; op=0x6f & Hl8 {
+	local val:1 = Hl8;
+	Hl8 = (val << 4) | (A & 0xf);
+	A = (A & 0xf0) | (val >> 4);
+	resultFlags(A);
+	parity(A);
+	$(HF) = 0;
+	$(NF) = 0;
+}
+
+macro inFlags(value) {
+	resultFlags(value);
+	parity(value);
+	$(HF) = 0;
+	$(NF) = 0;
+}
+
+PortA: "("^u8^")" is u8 { local addr:3 = (zext(A) << 8) | u8; export *[io]:1 addr; }
+Port0: "("^u8^")" is u8 { export *[io]:1 u8; }
+PortBC: "(BC)" is epsilon { local addr:3 = zext(BC16); export *[io]:1 addr; }
+insn: "IN"^Suffix A,PortA is A & Suffix & op=0xdb; PortA { A = PortA; }
+insn: "OUT"^Suffix PortA,A is A & Suffix & op=0xd3; PortA { PortA = A; }
+insn: "IN"^Suffix dst,PortBC is Suffix & op=0xed; group=1 & z=0 & dst & PortBC {
+	local data:1 = PortBC;
+	dst = data;
+	inFlags(data);
+}
+insn: "IN"^Suffix "F",PortBC is Suffix & op=0xed; op=0x70 & PortBC {
+	local data:1 = PortBC;
+	inFlags(data);
+}
+insn: "OUT"^Suffix PortBC,dst is Suffix & op=0xed; group=1 & z=1 & dst & PortBC { PortBC = dst; }
+insn: "IN0"^Suffix dst,Port0 is Suffix & op=0xed; group=0 & z=0 & dst; Port0 {
+	local data:1 = Port0;
+	dst = data;
+	inFlags(data);
+}
+insn: "IN0"^Suffix "F",Port0 is Suffix & op=0xed; op=0x30; Port0 {
+	local data:1 = Port0;
+	inFlags(data);
+}
+insn: "OUT0"^Suffix Port0,dst is Suffix & op=0xed; group=0 & z=1 & dst; Port0 { Port0 = dst; }
+
+insn: "TST"^Suffix A,dst is A & Suffix & op=0xed; group=0 & z=4 & dst {
+	local val:1 = A & dst;
+	logicFlags(val, 1);
+}
+insn: "TST"^Suffix A,Hl8 is A & Suffix & op=0xed; op=0x34 & Hl8 {
+	local val:1 = A & Hl8;
+	logicFlags(val, 1);
+}
+insn: "TST"^Suffix A,u8 is A & Suffix & op=0xed; op=0x64; u8 {
+	local val:1 = A & u8;
+	logicFlags(val, 1);
+}
+insn: "TSTIO"^Suffix u8 is Suffix & op=0xed; op=0x74; u8 {
+	local addr:3 = zext(C);
+	local data:1 = *[io]:1 addr;
+	local val:1 = data & u8;
+	logicFlags(val, 1);
+}
+
+# DD/FD byte transfers involving the index halves and indexed memory.
+insn: "LD"^Suffix dst,Ix8 is Suffix & op=0xdd; group=1 & y!=6 & z=6 & dst; Ix8 { dst = Ix8; }
+insn: "LD"^Suffix dst,Iy8 is Suffix & op=0xfd; group=1 & y!=6 & z=6 & dst; Iy8 { dst = Iy8; }
+insn: "LD"^Suffix Ix8,src is Suffix & op=0xdd; group=1 & y=6 & z!=6 & src; Ix8 { Ix8 = src; }
+insn: "LD"^Suffix Iy8,src is Suffix & op=0xfd; group=1 & y=6 & z!=6 & src; Iy8 { Iy8 = src; }
+
+IxHighDst: IXH is y=4 & IXH { export IXH; }
+IxHighDst: IXL is y=5 & IXL { export IXL; }
+IyHighDst: IYH is y=4 & IYH { export IYH; }
+IyHighDst: IYL is y=5 & IYL { export IYL; }
+IxHalf: IXH is z=4 & IXH { export IXH; }
+IxHalf: IXL is z=5 & IXL { export IXL; }
+IyHalf: IYH is z=4 & IYH { export IYH; }
+IyHalf: IYL is z=5 & IYL { export IYL; }
+
+insn: "LD"^Suffix IxHighDst,xySrc is Suffix & op=0xdd; group=1 & IxHighDst & xySrc { IxHighDst = xySrc; }
+insn: "LD"^Suffix IyHighDst,xySrc is Suffix & op=0xfd; group=1 & IyHighDst & xySrc { IyHighDst = xySrc; }
+insn: "LD"^Suffix xyDst,IxHalf is Suffix & op=0xdd; group=1 & xyDst & IxHalf { xyDst = IxHalf; }
+insn: "LD"^Suffix xyDst,IyHalf is Suffix & op=0xfd; group=1 & xyDst & IyHalf { xyDst = IyHalf; }
+insn: "LD"^Suffix IxHighDst,IxHalf is Suffix & op=0xdd; group=1 & IxHighDst & IxHalf { IxHighDst = IxHalf; }
+insn: "LD"^Suffix IyHighDst,IyHalf is Suffix & op=0xfd; group=1 & IyHighDst & IyHalf { IyHighDst = IyHalf; }
+
+IxByteDst: IxHighDst is IxHighDst { export IxHighDst; }
+IxByteDst: Ix8 is y=6; Ix8 { export Ix8; }
+IyByteDst: IyHighDst is IyHighDst { export IyHighDst; }
+IyByteDst: Iy8 is y=6; Iy8 { export Iy8; }
+
+insn: "INC"^Suffix IxByteDst is Suffix & op=0xdd; (group=0 & z=4) ... & IxByteDst { incByte(IxByteDst); }
+insn: "INC"^Suffix IyByteDst is Suffix & op=0xfd; (group=0 & z=4) ... & IyByteDst { incByte(IyByteDst); }
+insn: "DEC"^Suffix IxByteDst is Suffix & op=0xdd; (group=0 & z=5) ... & IxByteDst { decByte(IxByteDst); }
+insn: "DEC"^Suffix IyByteDst is Suffix & op=0xfd; (group=0 & z=5) ... & IyByteDst { decByte(IyByteDst); }
+insn: "LD"^Suffix IxByteDst,u8 is Suffix & op=0xdd; (group=0 & z=6) ... & IxByteDst; u8 { IxByteDst = u8; }
+insn: "LD"^Suffix IyByteDst,u8 is Suffix & op=0xfd; (group=0 & z=6) ... & IyByteDst; u8 { IyByteDst = u8; }
+
+macro aluAdd(value) { addByte(value, 0:1); }
+macro aluAdc(value) { addByte(value, $(CF)); }
+macro aluSub(value) { subByte(value, 0:1, A); }
+macro aluSbc(value) { subByte(value, $(CF), A); }
+macro aluAnd(value) { A = A & value; logicFlags(A, 1); }
+macro aluXor(value) { A = A ^ value; logicFlags(A, 0); }
+macro aluOr(value) { A = A | value; logicFlags(A, 0); }
+macro aluCp(value) { local unused:1; subByte(value, 0:1, unused); }
+
+insn: "ADD"^Suffix A,RegHL is A & Suffix & group=2 & y=0 & RegHL { aluAdd(RegHL); }
+insn: "ADD"^Suffix A,u8 is A & Suffix & group=3 & z=6 & y=0; u8 { aluAdd(u8); }
+insn: "ADD"^Suffix A,DdByte is A & Suffix & op=0xdd; (group=2 & y=0) ... & DdByte { aluAdd(DdByte); }
+insn: "ADD"^Suffix A,FdByte is A & Suffix & op=0xfd; (group=2 & y=0) ... & FdByte { aluAdd(FdByte); }
+
+insn: "ADC"^Suffix A,RegHL is A & Suffix & group=2 & y=1 & RegHL { aluAdc(RegHL); }
+insn: "ADC"^Suffix A,u8 is A & Suffix & group=3 & z=6 & y=1; u8 { aluAdc(u8); }
+insn: "ADC"^Suffix A,DdByte is A & Suffix & op=0xdd; (group=2 & y=1) ... & DdByte { aluAdc(DdByte); }
+insn: "ADC"^Suffix A,FdByte is A & Suffix & op=0xfd; (group=2 & y=1) ... & FdByte { aluAdc(FdByte); }
+
+insn: "SUB"^Suffix A,RegHL is A & Suffix & group=2 & y=2 & RegHL { aluSub(RegHL); }
+insn: "SUB"^Suffix A,u8 is A & Suffix & group=3 & z=6 & y=2; u8 { aluSub(u8); }
+insn: "SUB"^Suffix A,DdByte is A & Suffix & op=0xdd; (group=2 & y=2) ... & DdByte { aluSub(DdByte); }
+insn: "SUB"^Suffix A,FdByte is A & Suffix & op=0xfd; (group=2 & y=2) ... & FdByte { aluSub(FdByte); }
+
+insn: "SBC"^Suffix A,RegHL is A & Suffix & group=2 & y=3 & RegHL { aluSbc(RegHL); }
+insn: "SBC"^Suffix A,u8 is A & Suffix & group=3 & z=6 & y=3; u8 { aluSbc(u8); }
+insn: "SBC"^Suffix A,DdByte is A & Suffix & op=0xdd; (group=2 & y=3) ... & DdByte { aluSbc(DdByte); }
+insn: "SBC"^Suffix A,FdByte is A & Suffix & op=0xfd; (group=2 & y=3) ... & FdByte { aluSbc(FdByte); }
+
+insn: "AND"^Suffix A,RegHL is A & Suffix & group=2 & y=4 & RegHL { aluAnd(RegHL); }
+insn: "AND"^Suffix A,u8 is A & Suffix & group=3 & z=6 & y=4; u8 { aluAnd(u8); }
+insn: "AND"^Suffix A,DdByte is A & Suffix & op=0xdd; (group=2 & y=4) ... & DdByte { aluAnd(DdByte); }
+insn: "AND"^Suffix A,FdByte is A & Suffix & op=0xfd; (group=2 & y=4) ... & FdByte { aluAnd(FdByte); }
+
+insn: "XOR"^Suffix A,RegHL is A & Suffix & group=2 & y=5 & RegHL { aluXor(RegHL); }
+insn: "XOR"^Suffix A,u8 is A & Suffix & group=3 & z=6 & y=5; u8 { aluXor(u8); }
+insn: "XOR"^Suffix A,DdByte is A & Suffix & op=0xdd; (group=2 & y=5) ... & DdByte { aluXor(DdByte); }
+insn: "XOR"^Suffix A,FdByte is A & Suffix & op=0xfd; (group=2 & y=5) ... & FdByte { aluXor(FdByte); }
+
+insn: "OR"^Suffix A,RegHL is A & Suffix & group=2 & y=6 & RegHL { aluOr(RegHL); }
+insn: "OR"^Suffix A,u8 is A & Suffix & group=3 & z=6 & y=6; u8 { aluOr(u8); }
+insn: "OR"^Suffix A,DdByte is A & Suffix & op=0xdd; (group=2 & y=6) ... & DdByte { aluOr(DdByte); }
+insn: "OR"^Suffix A,FdByte is A & Suffix & op=0xfd; (group=2 & y=6) ... & FdByte { aluOr(FdByte); }
+
+insn: "CP"^Suffix A,RegHL is A & Suffix & group=2 & y=7 & RegHL { aluCp(RegHL); }
+insn: "CP"^Suffix A,u8 is A & Suffix & group=3 & z=6 & y=7; u8 { aluCp(u8); }
+insn: "CP"^Suffix A,DdByte is A & Suffix & op=0xdd; (group=2 & y=7) ... & DdByte { aluCp(DdByte); }
+insn: "CP"^Suffix A,FdByte is A & Suffix & op=0xfd; (group=2 & y=7) ... & FdByte { aluCp(FdByte); }

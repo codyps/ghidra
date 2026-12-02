@@ -21,10 +21,16 @@
     for reverse engineers and developers who want to explore the internals of TI
     calculator firmware.</P>
 
-    <P>For a TI-84 Plus CE, install the eZ80 language with the extension's
-    <TT>scripts/install-ce-language.sh</TT> script and restart Ghidra. Select
-    <B>TI-84 Plus CE Flash</B> for a 4 MiB raw flash image or a CE basecode update (.8eu).
+    <P>The extension includes the eZ80 language. Select <B>TI-84 Plus CE Flash</B>
+    for a 4 MiB raw flash image or a CE basecode update (.8eu).
     Begin at <TT>RESET_ENTRY</TT> for raw flash or <TT>BootOS</TT> for an OS update.</P>
+
+    <P>The loader seeds disassembly from the verified OS jump table and labels
+    its entries with the published ABI names. An OS update shows boot calls at
+    their addresses in an uninitialized external block. The
+    <B>TI-84 Plus CE Firmware</B> analyzer also adds ASIC register labels and
+    types USB descriptors returned by recognized getters. Enable it when
+    rerunning analysis on a previously imported image.</P>
 
     <P>Import a raw ROM or flash dump with the <B>TI Z80 Calculator ROM</B>
     loader. The loader supports TI-81, TI-82, TI-83, TI-85, TI-86, TI-83 Plus,
@@ -98,9 +104,8 @@
     state is not, the instruction property retains the logical address without
     inventing a physical overlay destination.</P>
 
-    <P><IMG src="help/shared/note.png" border="0">TI-73, TI-Nspire's TI-84 Plus
-    mode, and eZ80-based TI-84 Plus CE models are outside the current loader
-    scope.</P>
+    <P><IMG src="help/shared/note.png" border="0">The TI-73 and the TI-Nspire's
+    TI-84 Plus mode are outside the current loader scope.</P>
 
   </BODY>
 </HTML>

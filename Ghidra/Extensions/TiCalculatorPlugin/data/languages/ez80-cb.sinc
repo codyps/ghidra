@@ -1,0 +1,90 @@
+macro cbRlc(value) {
+	local old:1 = value;
+	local result:1 = (old << 1) | (old >> 7);
+	logicFlags(result, 0);
+	$(CF) = old >> 7;
+	value = result;
+}
+macro cbRrc(value) {
+	local old:1 = value;
+	local result:1 = (old >> 1) | (old << 7);
+	logicFlags(result, 0);
+	$(CF) = old & 1;
+	value = result;
+}
+macro cbRl(value) {
+	local old:1 = value;
+	local result:1 = (old << 1) | $(CF);
+	logicFlags(result, 0);
+	$(CF) = old >> 7;
+	value = result;
+}
+macro cbRr(value) {
+	local old:1 = value;
+	local result:1 = (old >> 1) | ($(CF) << 7);
+	logicFlags(result, 0);
+	$(CF) = old & 1;
+	value = result;
+}
+macro cbSla(value) {
+	local old:1 = value;
+	local result:1 = old << 1;
+	logicFlags(result, 0);
+	$(CF) = old >> 7;
+	value = result;
+}
+macro cbSra(value) {
+	local old:1 = value;
+	local result:1 = old s>> 1;
+	logicFlags(result, 0);
+	$(CF) = old & 1;
+	value = result;
+}
+macro cbSrl(value) {
+	local old:1 = value;
+	local result:1 = old >> 1;
+	logicFlags(result, 0);
+	$(CF) = old & 1;
+	value = result;
+}
+macro bitTest(value, bit) {
+	local tested:1 = value & (1 << bit);
+	resultFlags(tested);
+	$(PF) = $(ZF);
+	$(HF) = 1;
+	$(NF) = 0;
+}
+
+insn: "RLC"^Suffix RegHL is Suffix & op=0xcb; group=0 & y=0 & RegHL { cbRlc(RegHL); }
+insn: "RLC"^Suffix Ix8 is Suffix & op=0xdd; op=0xcb; Ix8; group=0 & y=0 & z=6 { cbRlc(Ix8); }
+insn: "RLC"^Suffix Iy8 is Suffix & op=0xfd; op=0xcb; Iy8; group=0 & y=0 & z=6 { cbRlc(Iy8); }
+insn: "RRC"^Suffix RegHL is Suffix & op=0xcb; group=0 & y=1 & RegHL { cbRrc(RegHL); }
+insn: "RRC"^Suffix Ix8 is Suffix & op=0xdd; op=0xcb; Ix8; group=0 & y=1 & z=6 { cbRrc(Ix8); }
+insn: "RRC"^Suffix Iy8 is Suffix & op=0xfd; op=0xcb; Iy8; group=0 & y=1 & z=6 { cbRrc(Iy8); }
+insn: "RL"^Suffix RegHL is Suffix & op=0xcb; group=0 & y=2 & RegHL { cbRl(RegHL); }
+insn: "RL"^Suffix Ix8 is Suffix & op=0xdd; op=0xcb; Ix8; group=0 & y=2 & z=6 { cbRl(Ix8); }
+insn: "RL"^Suffix Iy8 is Suffix & op=0xfd; op=0xcb; Iy8; group=0 & y=2 & z=6 { cbRl(Iy8); }
+insn: "RR"^Suffix RegHL is Suffix & op=0xcb; group=0 & y=3 & RegHL { cbRr(RegHL); }
+insn: "RR"^Suffix Ix8 is Suffix & op=0xdd; op=0xcb; Ix8; group=0 & y=3 & z=6 { cbRr(Ix8); }
+insn: "RR"^Suffix Iy8 is Suffix & op=0xfd; op=0xcb; Iy8; group=0 & y=3 & z=6 { cbRr(Iy8); }
+insn: "SLA"^Suffix RegHL is Suffix & op=0xcb; group=0 & y=4 & RegHL { cbSla(RegHL); }
+insn: "SLA"^Suffix Ix8 is Suffix & op=0xdd; op=0xcb; Ix8; group=0 & y=4 & z=6 { cbSla(Ix8); }
+insn: "SLA"^Suffix Iy8 is Suffix & op=0xfd; op=0xcb; Iy8; group=0 & y=4 & z=6 { cbSla(Iy8); }
+insn: "SRA"^Suffix RegHL is Suffix & op=0xcb; group=0 & y=5 & RegHL { cbSra(RegHL); }
+insn: "SRA"^Suffix Ix8 is Suffix & op=0xdd; op=0xcb; Ix8; group=0 & y=5 & z=6 { cbSra(Ix8); }
+insn: "SRA"^Suffix Iy8 is Suffix & op=0xfd; op=0xcb; Iy8; group=0 & y=5 & z=6 { cbSra(Iy8); }
+insn: "SRL"^Suffix RegHL is Suffix & op=0xcb; group=0 & y=7 & RegHL { cbSrl(RegHL); }
+insn: "SRL"^Suffix Ix8 is Suffix & op=0xdd; op=0xcb; Ix8; group=0 & y=7 & z=6 { cbSrl(Ix8); }
+insn: "SRL"^Suffix Iy8 is Suffix & op=0xfd; op=0xcb; Iy8; group=0 & y=7 & z=6 { cbSrl(Iy8); }
+
+insn: "BIT"^Suffix y,RegHL is Suffix & op=0xcb; group=1 & y & RegHL { bitTest(RegHL, y); }
+insn: "BIT"^Suffix y,Ix8 is Suffix & op=0xdd; op=0xcb; Ix8; group=1 & y & z=6 { bitTest(Ix8, y); }
+insn: "BIT"^Suffix y,Iy8 is Suffix & op=0xfd; op=0xcb; Iy8; group=1 & y & z=6 { bitTest(Iy8, y); }
+
+insn: "RES"^Suffix y,RegHL is Suffix & op=0xcb; group=2 & y & RegHL { RegHL = RegHL & ~(1 << y); }
+insn: "RES"^Suffix y,Ix8 is Suffix & op=0xdd; op=0xcb; Ix8; group=2 & y & z=6 { Ix8 = Ix8 & ~(1 << y); }
+insn: "RES"^Suffix y,Iy8 is Suffix & op=0xfd; op=0xcb; Iy8; group=2 & y & z=6 { Iy8 = Iy8 & ~(1 << y); }
+
+insn: "SET"^Suffix y,RegHL is Suffix & op=0xcb; group=3 & y & RegHL { RegHL = RegHL | (1 << y); }
+insn: "SET"^Suffix y,Ix8 is Suffix & op=0xdd; op=0xcb; Ix8; group=3 & y & z=6 { Ix8 = Ix8 | (1 << y); }
+insn: "SET"^Suffix y,Iy8 is Suffix & op=0xfd; op=0xcb; Iy8; group=3 & y & z=6 { Iy8 = Iy8 | (1 << y); }

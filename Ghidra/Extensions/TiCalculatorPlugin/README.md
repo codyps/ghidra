@@ -11,14 +11,9 @@ TI-89 Titanium, and Voyage 200. See the [import guide and tested firmware versio
 
 ## TI-84 Plus CE
 
-From the installed `TiCalculatorPlugin` directory (or the extension directory
-in a source checkout), run the following once and restart Ghidra. The script
-installs the tested revision of the [eZ80 language module](https://github.com/rpitasky/ez80-ghidra-extension/tree/fbbc44d7b27b61835530ef03c5396634089d7a09).
-Skip this step if that language is already installed.
-
-```sh
-sh scripts/install-ce-language.sh
-```
+The extension includes its own SLEIGH eZ80 language. If you previously used
+`install-ce-language.sh`, remove its old `data/languages/ez80/` directory before
+starting Ghidra. Both definitions use the same language ID.
 
 Import a **4 MiB raw flash dump** or a **CE basecode OS update (.8eu)** and select **TI-84 Plus CE Flash**. For
 headless import, use the following command with your project and image paths.
@@ -28,15 +23,89 @@ analyzeHeadless /path/to/projects CE -import /path/to/ce.rom \
   -loader Ti84CeLoader -processor ez80:LE:24:default
 ```
 
-For raw flash, analysis starts at `RESET_ENTRY` in short mode. A long jump can switch
-disassembly into 24-bit ADL mode. Flash occupies `000000–3FFFFF`, RAM
-`D00000–D3FFFF`, and video RAM `D40000–D657FF`. The flash bytes retain
-their file offsets. RAM and VRAM start uninitialized. For a binary CE OS update, the loader maps only the program-image field at
-`020100`, seeds ADL disassembly at the OS jump table, and labels the boot,
-interrupt and USB API entries that jump into the mapped image. Run the real
-firmware regression with `TI84CE_OS_585` set to the path of TI's 5.8.5.0074
-update and `./gradlew :TiCalculatorPlugin:integrationTest --tests '*Ti84CeLoaderTest'`
-from the Ghidra checkout. [CE hardware memory map](https://ce-programming.github.io/toolchain/v10.1/static/hardware.html)
+For raw flash, analysis starts at `RESET_ENTRY` in short mode. Flash occupies
+`000000–3FFFFF` and retains its file offsets. A binary OS update maps its
+program-image field at `020100`. The loader reads the contiguous ADL jump table
+starting at `020108`, seeds disassembly at each verified stub and destination,
+and uses published ABI names where available. For raw flash, the OS size record
+must bound the table and its destinations before the loader seeds ADL.
+[CE toolchain ABI addresses](https://github.com/CE-Programming/toolchain/blob/7643f1a71e0d669f67dda22e8a4c38041812ce8a/src/include/ti84pce.inc)
+
+OS updates reference boot ROM jump entries outside the supplied bytes. An
+uninitialized external block carries the boot ABI addresses and labels. New
+OS-update imports disable speculative no-return discovery because it can clear
+valid code after calls to missing boot helpers.
+
+RAM `D00000–D3FFFF` and video RAM `D40000–D657FF` start uninitialized.
+The analyzer maps volatile ASIC registers in both memory and port space, with
+labels for commonly used USB, LCD, interrupt, timer, keypad, and other registers.
+It types USB device and configuration records when a verified getter returns
+the inline data and the descriptor lengths and counts are consistent. Run Auto
+Analyze with **TI-84 Plus CE Firmware** enabled to add this markup to a
+previously imported program. Reanalysis preserves existing code and data. A
+fresh import places the verified descriptors before general disassembly.
+[ASIC address decoding](https://github.com/CE-Programming/CEmu/blob/dd38ccec41cf201dcd360b2928f6db301cfbe9da/core/mem.c)
+
+To recover an inline `Boot_case8` or `Boot_case16` jump table, place the cursor
+on its ADL `CALL` and run **RecoverTi84CeInlineSwitch.java** in Script Manager.
+The script types the case values and destinations, replacing any disassembly
+in the table, then disassembles the case targets.
+
+The processor models 16-bit Z80 and 24-bit ADL instructions, the four mode
+suffixes, MB-relative addressing, separate short and long stacks, and mixed-mode
+call and return frames. A direct transfer supplies ADL context at its
+destination. The **TI-84 Plus CE Indirect Modes** analyzer resolves constant-register jumps
+and short calls or jumps for which the listing establishes the memory base register.
+It also recovers the return mode of bounded straight-line helpers that preserve the
+call frame and end in a suffixed return. Set `ADL` manually for transfers whose
+destination or mode remains ambiguous. The compiler
+spec uses the CE C toolchain's ADL stack convention. The processor model
+abstracts refresh timing, asynchronous interrupt delivery, and peripherals.
+[Zilog eZ80 CPU User Manual](https://www.zilog.com/docs/UM0077.pdf)
+[CE C toolchain ABI](https://ce-programming.github.io/toolchain/v9.0/static/faq.html#arguments-and-returns)
+
+Run the processor and loader regressions from the Ghidra checkout.
+
+```sh
+./gradlew :TiCalculatorPlugin:integrationTest --tests '*Ez80LanguageTest' --tests '*Ti84CeLoaderTest'
+```
+
+Set `TI84CE_OS_585` to the path of TI's 5.8.5.0074 update to include the
+firmware and USB descriptor checks.
+
+### Native calculator programs
+
+Use **TI Calculator Native Program** for a single native CE `.8xp` or AMS `.89z` or `.9xz`.
+The loader checks the variable type, executable tag, lengths, and checksum, and retains
+the original file bytes. CE programs start in ADL mode at `D1A881` with named OS and boot
+ABI addresses. Import uncompressed output to analyze the application body directly.
+[CE container writer](https://github.com/mateoconlechuga/convbin/blob/master/src/convert.c)
+
+Native AMS programs map at `00010000` for analysis. The loader applies and records the
+standard native relocation pairs. The **TI 68k AMS Call Sites** analyzer records ROM-call
+indices in the application. After analysis, run **LinkTiAmsProgram.java** and choose the
+matching AMS firmware program in the same project. In a headless script invocation,
+pass the firmware's project path such as `/firmware/ti89v209.rom`. The script adds
+external call references and applies the same verified prototypes to linked imports.
+The native relocation parser covers the standard single-variable executable layout.
+Kernel-specific and compressed tables interpreted by an application's startup code
+remain part of that code. [GCC4TI native linker format](https://debrouxl.github.io/gcc4ti/ld.html) · [AMS EX_patch](https://debrouxl.github.io/gcc4ti/system.html#EX_patch)
+
+### Firmware comparison reports
+
+Run **ExportTiFirmwareReport.java** on an analyzed CE or 68k firmware program and
+select an output TSV. In headless mode, pass the output path as the script argument.
+Each report records the original input SHA-256. The comparison uses vector phase and
+slot for 68k vectors, table index for AMS exports, and ABI entry address for CE exports.
+Call sites use a named function and offset when available, with an address fallback.
+Changed call-site addresses across firmware versions may represent moved code.
+
+```sh
+python3 scripts/compare_ti_firmware_reports.py before.tsv after.tsv
+```
+
+The JSON lists added, removed, and changed observations with both firmware hashes.
+Use two reports for the same input hash to check for an analysis regression.
 
 ## Classic Z80 calculators
 
@@ -199,6 +268,14 @@ participate in joint mapper/control-flow refinement, without assuming an unknown
 stack contains a valid return continuation.
 
 ## Link services
+
+Enable **TI Plus Bank Calls** in Auto Analyze or run it on a selection through
+One Shot analysis. It works across disassembled TI-83 Plus and TI-84 Plus family ROM
+code and validates the
+fixed `RST 28h` dispatcher and reads selectors from the OS and boot tables. Resolved
+calls have references to the physical ROM page, and their fallthrough skips the
+two-byte selector. Calls with an unknown current bank remain unresolved. Existing
+selector data and fallthrough overrides are preserved.
 
 Enable **TI-84 Plus Link Services** to trace the monochrome TI-84 Plus and
 TI-84 Plus Silver Edition. The analyzer resolves `B_CALL` selectors through

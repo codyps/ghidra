@@ -31,7 +31,7 @@ import ghidra.app.util.importer.ProgramLoader;
 import ghidra.program.model.address.AddressSet;
 import ghidra.program.model.listing.Instruction;
 import ghidra.program.model.listing.Program;
-import ghidra.program.util.DefaultLanguageService;
+import ghidra.program.model.mem.MemoryBlock;
 import ghidra.test.AbstractGhidraHeadedIntegrationTest;
 import ghidra.util.task.TaskMonitor;
 
@@ -52,8 +52,34 @@ public class Ti84CeLoaderTest extends AbstractGhidraHeadedIntegrationTest {
 				var flash = memory.getBlock("FLASH");
 				assertEquals(0x20100, flash.getStart().getOffset());
 				assertEquals(0x9d7d2, flash.getSize());
+				assertFalse(program.getOptions(Program.ANALYSIS_PROPERTIES)
+						.getBoolean("Non-Returning Functions - Discovered", true));
 				var space = flash.getStart().getAddressSpace();
 				assertNull(memory.getBlock(space.getAddress(0)));
+				var symbols = program.getSymbolTable();
+				var codeMap = program.getAddressSetPropertyMap(Program.CODE_MAP_NAME);
+				for (int slot : new int[] { 0x20108, 0x2010c, 0x2014c, 0x21700, 0x22308 }) {
+					var entry = space.getAddress(slot);
+					assertTrue(symbols.isExternalEntryPoint(entry));
+					assertTrue(codeMap.getAddressSet().contains(entry));
+					var implementation = space.getAddress(memory.getInt(entry) >>> 8);
+					assertTrue(codeMap.getAddressSet().contains(implementation));
+				}
+				assertEquals("GetCSC", symbols.getPrimarySymbol(space.getAddress(0x2014c)).getName());
+				assertFalse(symbols.isExternalEntryPoint(space.getAddress(0x2230c)));
+				assertEquals("TiCeOsSize",
+					program.getListing().getDataAt(space.getAddress(0x20104)).getDataType().getName());
+				var bootCall = space.getAddress(0x150);
+				assertEquals("Boot_imul_b", symbols.getPrimarySymbol(bootCall).getName());
+				assertEquals(MemoryBlock.EXTERNAL_BLOCK_NAME, memory.getBlock(bootCall).getName());
+				assertFalse(memory.getBlock(bootCall).isInitialized());
+				var mmio = space.getAddress(0xe30018);
+				assertEquals("MMIO_LCD_CONTROL", symbols.getPrimarySymbol(mmio).getName());
+				assertTrue(memory.getBlock(mmio).isVolatile());
+				assertFalse(memory.getBlock(mmio).isExecute());
+				var usbPort = program.getAddressFactory().getAddressSpace("io").getAddress(0x3010);
+				assertEquals("PORT_USB_COMMAND", symbols.getPrimarySymbol(usbPort).getName());
+				assertTrue(memory.getBlock(usbPort).isVolatile());
 				// Each ADL getter loads HL with the descriptor address, then returns.
 				int[] descriptors = { 0xbcb6c, 0xbcb9e, 0xbcc30, 0xbcc72, 0xbccb5, 0xbccf8 };
 				String[] prefixes = { "1201000200000040510408e0200201020003",
@@ -64,17 +90,30 @@ public class Ti84CeLoaderTest extends AbstractGhidraHeadedIntegrationTest {
 					var load = disassemble(program, descriptors[i] - 9, 4);
 					assertEquals("LD", load.getMnemonicString());
 					assertEquals(descriptors[i], load.getScalar(1).getUnsignedValue());
+					var data = program.getListing().getDefinedDataAt(address);
+					assertNotNull(data);
+					assertEquals(i < 2 ? "USB_Device_Descriptor" : "USB_Configuration_Descriptor",
+						data.getDataType().getName());
 					var expected = HexFormat.of().parseHex(prefixes[i]);
 					byte[] actual = new byte[expected.length];
 					assertEquals(actual.length, memory.getBytes(address, actual));
 					assertArrayEquals(expected, actual);
 				}
 				for (int base : new int[] { 0xbcc72, 0xbccb5, 0xbccf8 }) {
+					var listing = program.getListing();
+					assertEquals("USB_Interface_Descriptor",
+						listing.getDataAt(space.getAddress(base + 9)).getDataType().getName());
+					assertEquals("USB_Endpoint_Descriptor",
+						listing.getDataAt(space.getAddress(base + 18)).getDataType().getName());
+					assertEquals("USB_OTG_Descriptor",
+						listing.getDataAt(space.getAddress(base + 32)).getDataType().getName());
 					byte[] subordinate = new byte[26];
 					memory.getBytes(space.getAddress(base + 9), subordinate);
 					assertArrayEquals(HexFormat.of().parseHex(
 						"0904000002ff0100000705810240000007050202400000030903"), subordinate);
 				}
+				assertEquals("USB_HID_Descriptor", program.getListing()
+						.getDataAt(space.getAddress(0xbcc42)).getDataType().getName());
 				int[][] usbCalls = { {0x2b080, 0xbcb54}, {0x2b25c, 0xbcb86},
 					{0x2b100, 0xbcc5a}, {0x2b152, 0xbcc9d}, {0x2b1a4, 0xbcce0},
 					{0x2b2ab, 0xbcc18} };
@@ -129,10 +168,44 @@ public class Ti84CeLoaderTest extends AbstractGhidraHeadedIntegrationTest {
 	}
 
 	@Test
+	public void marksOnlyTheVerifiedJumpRunInRawFlash() throws Exception {
+		byte[] image = new byte[Ti84CeLoader.FLASH_SIZE];
+		// Size record followed by two OS entries, then a JP beyond the OS limit.
+		// A valid-looking JP after that break must remain unmarked.
+		var bytes = ByteBuffer.wrap(image).order(ByteOrder.LITTLE_ENDIAN);
+		bytes.putInt(0x20104, (0x22000 << 8) | 0xc3);
+		bytes.putInt(0x20108, (0x21000 << 8) | 0xc3);
+		bytes.putInt(0x2010c, (0x21004 << 8) | 0xc3);
+		bytes.putInt(0x20110, (0x23000 << 8) | 0xc3);
+		bytes.putInt(0x20114, (0x21008 << 8) | 0xc3);
+		// A getter with an inline configuration whose total length exceeds the OS bound.
+		bytes.position(0x21fe0);
+		bytes.put(HexFormat.of().parseHex("21fdffffcd2c010001000000dd0ffd21f81f02ddf9dde1c90902ff"));
+		try (var results = ProgramLoader.builder().source(image).name("synthetic-ce.rom")
+				.loaders(Ti84CeLoader.class).language(Ti84CeLoader.LANGUAGE).load()) {
+			Program program = results.getPrimaryDomainObject(this);
+			try {
+				var sp = program.getAddressFactory().getDefaultAddressSpace();
+				var symbols = program.getSymbolTable();
+				assertTrue(symbols.isExternalEntryPoint(sp.getAddress(0x20108)));
+				assertTrue(symbols.isExternalEntryPoint(sp.getAddress(0x2010c)));
+				assertFalse(symbols.isExternalEntryPoint(sp.getAddress(0x20110)));
+				assertFalse(symbols.isExternalEntryPoint(sp.getAddress(0x20114)));
+				assertTrue(program.getAddressSetPropertyMap(Program.CODE_MAP_NAME)
+						.getAddressSet().contains(sp.getAddress(0x21000)));
+				assertNull(program.getListing().getDefinedDataAt(sp.getAddress(0x21ff8)));
+				assertNull(program.getMemory().getBlock(MemoryBlock.EXTERNAL_BLOCK_NAME));
+				assertEquals(1, program.getProgramContext()
+						.getValue(program.getRegister("ADL"), sp.getAddress(0x21000), false).intValue());
+			}
+			finally {
+				program.release(this);
+			}
+		}
+	}
+
+	@Test
 	public void followsLongJumpIntoAdlMode() throws Exception {
-		Assume.assumeTrue("Install the optional eZ80 language to run this test",
-			DefaultLanguageService.getLanguageService().getLanguageDescriptions(false).stream()
-				.anyMatch(d -> d.getLanguageID().getIdAsString().equals(Ti84CeLoader.LANGUAGE)));
 		byte[] image = new byte[Ti84CeLoader.FLASH_SIZE];
 		// LD HL,1234h in reset mode, then JP.LIL 012345h.
 		var resetCode = HexFormat.of().parseHex("2134125bc3452301");
