@@ -16,6 +16,9 @@
 package com.codyps.ghidra.ticalc;
 
 import java.util.*;
+import java.util.concurrent.TimeUnit;
+
+import com.google.gson.Gson;
 
 import ghidra.app.cmd.function.CreateFunctionCmd;
 import ghidra.app.plugin.core.analysis.AutoAnalysisManager;
@@ -49,6 +52,7 @@ public class TiBankSwitchAnalyzer extends AbstractAnalyzer {
 	private static final String BANK_EFFECT_PREFIX = "TI bank effect:";
 	private static final String BANK_ACCESS_PREFIX = "TI banked ";
 	private static final String IY_RECOVERY_OPTION = "TI-OS IY recovery";
+	static final String REFINEMENT_PROFILE = "TI Analysis Refinement Profile";
 	private IyRecoveryMode iyRecoveryMode = IyRecoveryMode.AUTO;
 
 	public enum IyRecoveryMode {
@@ -113,7 +117,9 @@ public class TiBankSwitchAnalyzer extends AbstractAnalyzer {
 			return false;
 		}
 
-		Set<Address> restoreStubEntries = discoverRestoreStubs(program, model, monitor, log);
+		TiAnalysisMarkup markup = new TiAnalysisMarkup(program);
+		markup.clear(monitor);
+		Set<Address> restoreStubEntries = discoverRestoreStubs(program, model, monitor, log, markup);
 		boolean tiOsIyConvention = iyRecoveryMode == IyRecoveryMode.ASSUME_TI_OS ||
 			(iyRecoveryMode == IyRecoveryMode.AUTO && hasTiOsIyInitialization(program, model));
 		PcodeValueResolver resolver =
@@ -129,8 +135,6 @@ public class TiBankSwitchAnalyzer extends AbstractAnalyzer {
 			if (outputs.isEmpty()) {
 				continue;
 			}
-			clearPreviousMarkup(program, instruction);
-
 			ValueSet ports = ValueSet.empty();
 			ValueSet values = ValueSet.empty();
 			for (PcodeOp output : outputs) {
@@ -170,16 +174,17 @@ public class TiBankSwitchAnalyzer extends AbstractAnalyzer {
 					values.origins().stream().filter(origin -> origin.startsWith("bank-read@"))
 						.map(origin -> origin.substring("bank-read@".length())).collect(
 							java.util.stream.Collectors.toSet())));
-			markupSelections(program, instruction, bankPorts,
+			markupSelections(program, markup, instruction, bankPorts,
 				ports.hasUnlistedPossibilities(), values,
 				selections, restoreKind);
 			if (restoreKind != RestoreKind.NONE) {
-				markRestoringFunction(program, instruction,
-					ti83SplitRestore ? List.of(0, 2) : bankPorts, restoreKind);
+				markRestoringFunction(program, markup, instruction,
+					ti83SplitRestore ? List.of(0, 2) : bankPorts);
 			}
 		}
 		new MapperStateAnalyzer(program, model, bankWriteEffects, resolver, tiOsIyConvention,
-			monitor, log).analyze();
+			monitor, log, markup).analyze();
+		annotatePeripheralPorts(program, model, resolver, markup, monitor);
 		return true;
 	}
 
@@ -215,17 +220,50 @@ public class TiBankSwitchAnalyzer extends AbstractAnalyzer {
 		}
 		List<PcodeOp> result = new ArrayList<>();
 		for (PcodeOp op : instruction.getPcode()) {
-			if (op.getOpcode() != PcodeOp.STORE || op.getNumInputs() != 3 ||
-				!op.getInput(0).isConstant()) {
-				continue;
-			}
-			AddressSpace storeSpace = program.getAddressFactory()
-					.getAddressSpace((int) op.getInput(0).getOffset());
-			if (io.equals(storeSpace)) {
+			if (op.getOpcode() == PcodeOp.STORE && accessesIoSpace(program, io, op)) {
 				result.add(op);
 			}
 		}
 		return result;
+	}
+
+	private static boolean accessesIoSpace(Program program, AddressSpace io, PcodeOp op) {
+		return (op.getOpcode() == PcodeOp.LOAD || op.getOpcode() == PcodeOp.STORE) &&
+			op.getInput(0).isConstant() && io.equals(program.getAddressFactory()
+				.getAddressSpace((int) op.getInput(0).getOffset()));
+	}
+
+	private static void annotatePeripheralPorts(Program program, TiCalculatorModel model,
+			PcodeValueResolver resolver, TiAnalysisMarkup markup, TaskMonitor monitor)
+			throws CancelledException {
+		Map<Integer, String> ports = model.peripheralPorts();
+		AddressSpace io = program.getAddressFactory().getAddressSpace("io");
+		if (ports.isEmpty() || io == null) {
+			return;
+		}
+		for (Instruction instruction : program.getListing().getInstructions(true)) {
+			monitor.checkCancelled();
+			for (PcodeOp op : instruction.getPcode()) {
+				if (!accessesIoSpace(program, io, op)) {
+					continue;
+				}
+				Varnode address = op.getInput(1);
+				boolean read = op.getOpcode() == PcodeOp.LOAD;
+				Set<Integer> values = address.isConstant() ?
+					Set.of((int) address.getOffset() & 0xff) :
+					resolver.resolveAt(instruction, address, op).possibleValues();
+				if (values.size() != 1) {
+					continue;
+				}
+				int port = values.iterator().next();
+				if (ports.containsKey(port)) {
+					// Computed ports use the mnemonic so a register operand keeps its reference.
+					int operand = address.isConstant() ? (read ? 1 : 0) : Reference.MNEMONIC;
+					markup.addReference(instruction.getMinAddress(), io.getAddress(port),
+						read ? RefType.READ : RefType.WRITE, operand);
+				}
+			}
+		}
 	}
 
 	private static boolean isCpuCall(Instruction instruction) {
@@ -347,7 +385,8 @@ public class TiBankSwitchAnalyzer extends AbstractAnalyzer {
 	}
 
 	private static Set<Address> discoverRestoreStubs(Program program, TiCalculatorModel model,
-			TaskMonitor monitor, MessageLog log) throws CancelledException {
+			TaskMonitor monitor, MessageLog log, TiAnalysisMarkup markup)
+			throws CancelledException {
 		Set<Address> entries = new LinkedHashSet<>();
 		Listing listing = program.getListing();
 		InstructionIterator instructions = listing.getInstructions(true);
@@ -402,19 +441,17 @@ public class TiBankSwitchAnalyzer extends AbstractAnalyzer {
 					.applyTo(program, monitor);
 				function = listing.getFunctionAt(target);
 			}
-			markFunctionEffect(function,
+			markFunctionEffect(markup, function,
 				" restores bank port 0x%02X from the saved entry value before return."
 					.formatted(port));
-			markFunctionEffect(listing.getFunctionContaining(push.getMinAddress()),
+			markFunctionEffect(markup, listing.getFunctionContaining(push.getMinAddress()),
 				" preserves bank port 0x%02X through %s after the indirect callee returns."
 					.formatted(port, functionName));
-			addAnalysisReference(program, load, target);
-			String comment = push.getComment(CommentType.EOL);
-			if (comment == null || comment.startsWith("TI synthetic return ")) {
-				push.setComment(CommentType.EOL,
-					"TI synthetic return to %s; restores bank port 0x%02X"
-						.formatted(functionName, port));
+			if (Arrays.stream(load.getReferencesFrom()).noneMatch(r -> r.getToAddress().equals(target))) {
+				markup.addReference(load.getMinAddress(), target, RefType.DATA, 1);
 			}
+			markup.setComment(push, "TI synthetic return to %s; restores bank port 0x%02X"
+				.formatted(functionName, port));
 		}
 		return entries;
 	}
@@ -435,22 +472,12 @@ public class TiBankSwitchAnalyzer extends AbstractAnalyzer {
 		}
 	}
 
-	private static void addAnalysisReference(Program program, Instruction from, Address target) {
-		for (Reference reference : from.getReferencesFrom()) {
-			if (reference.getToAddress().equals(target)) {
-				return;
-			}
-		}
-		program.getReferenceManager().addMemoryReference(from.getMinAddress(), target,
-			RefType.DATA, SourceType.ANALYSIS, 1);
-	}
-
-	private static void markRestoringFunction(Program program, Instruction output,
-			List<Integer> ports, RestoreKind restoreKind) {
+	private static void markRestoringFunction(Program program, TiAnalysisMarkup markup,
+			Instruction output, List<Integer> ports) {
 		String portText = ports.stream().map(port -> "0x%02X".formatted(port))
 			.collect(java.util.stream.Collectors.joining(", "));
 		String portLabel = ports.size() == 1 ? "port" : "ports";
-		markFunctionEffect(program.getListing().getFunctionContaining(output.getMinAddress()),
+		markFunctionEffect(markup, program.getListing().getFunctionContaining(output.getMinAddress()),
 			" contains a saved-selector write to bank %s %s; whole-function preservation is not implied."
 				.formatted(portLabel, portText));
 
@@ -464,7 +491,7 @@ public class TiBankSwitchAnalyzer extends AbstractAnalyzer {
 			if (next.getFlowType().isTerminal()) {
 				String comment = next.getComment(CommentType.EOL);
 				if (comment == null || comment.startsWith("TI bank mapping restored")) {
-					next.setComment(CommentType.EOL,
+					markup.setComment(next,
 						"TI bank mapping restored before return (%s %s)"
 							.formatted(portLabel, portText));
 				}
@@ -476,35 +503,12 @@ public class TiBankSwitchAnalyzer extends AbstractAnalyzer {
 		}
 	}
 
-	private static void markFunctionEffect(Function function, String effect) {
-		if (function == null) {
-			return;
-		}
-		String comment = function.getRepeatableComment();
-		if (comment == null || comment.startsWith(BANK_EFFECT_PREFIX)) {
-			function.setRepeatableComment(BANK_EFFECT_PREFIX + effect);
-		}
+	private static void markFunctionEffect(TiAnalysisMarkup markup, Function function,
+			String effect) {
+		markup.setComment(function, BANK_EFFECT_PREFIX + effect);
 	}
 
-	private static void clearPreviousMarkup(Program program, Instruction instruction) {
-		String comment = instruction.getComment(CommentType.EOL);
-		if (comment != null && comment.startsWith("TI bank ")) {
-			instruction.setComment(CommentType.EOL, null);
-		}
-		ReferenceManager references = program.getReferenceManager();
-		for (Reference reference : instruction.getReferencesFrom()) {
-			if (reference.getSource() != SourceType.ANALYSIS ||
-				!reference.getReferenceType().isData()) {
-				continue;
-			}
-			var block = program.getMemory().getBlock(reference.getToAddress());
-			if (block != null && block.getName().matches("WIN[123]_(ROM|RAM)_[0-9A-F]{2}")) {
-				references.delete(reference);
-			}
-		}
-	}
-
-	private static void markupSelections(Program program, Instruction instruction,
+	private static void markupSelections(Program program, TiAnalysisMarkup markup, Instruction instruction,
 			List<Integer> ports, boolean unknownPort, ValueSet values,
 			Collection<TiCalculatorModel.BankSelection> selections,
 			RestoreKind restoreKind) {
@@ -518,8 +522,7 @@ public class TiBankSwitchAnalyzer extends AbstractAnalyzer {
 			}
 			Address target = block.getStart();
 			if (referenced.add(target)) {
-				program.getReferenceManager().addMemoryReference(instruction.getMinAddress(), target,
-					RefType.DATA, SourceType.ANALYSIS, 0);
+				markup.addReference(instruction.getMinAddress(), target, RefType.DATA, 0);
 				targets.add(blockName);
 			}
 		}
@@ -540,7 +543,7 @@ public class TiBankSwitchAnalyzer extends AbstractAnalyzer {
 				targets.size() <= MAX_DESCRIBED_VALUES ? " -> " + String.join(", ", targets) :
 					" -> " + targets.size() + " candidate overlays";
 		}
-		instruction.setComment(CommentType.EOL,
+		markup.setComment(instruction,
 			"TI bank port %s = %s%s".formatted(portText, valueText, suffix));
 	}
 
@@ -1144,6 +1147,7 @@ public class TiBankSwitchAnalyzer extends AbstractAnalyzer {
 		private final Listing listing;
 		private final Disassembler disassembler;
 		private final ReferenceManager references;
+		private final TiAnalysisMarkup markup;
 		private final AddressSpace defaultSpace;
 		private final ObjectPropertyMap<TiBankedMemoryAccessInfo> accessProperties;
 		private final Map<Address, MapperState> states = new HashMap<>();
@@ -1151,9 +1155,8 @@ public class TiBankSwitchAnalyzer extends AbstractAnalyzer {
 		private final Map<Address, FunctionMapperEffect> functionMapperEffects = new HashMap<>();
 		private final Map<MapperCallKey, MapperState> mapperCallSummaries = new HashMap<>();
 		private final Set<Address> inspectedNewEffects = new HashSet<>();
-		private final Map<Address, Set<Address>> computedFlows = new HashMap<>();
 		private final Map<Address, Map<Address, MapperState>> syntheticFlows = new HashMap<>();
-		private final Map<Address, Set<Address>> syntheticJumpTargets = new HashMap<>();
+		private final Map<Address, Set<Address>> qualifiedJumpTargets = new HashMap<>();
 		private final Map<Address, Boolean> tailDispatchStubs = new HashMap<>();
 		private final Map<Address, Set<String>> frontiers = new TreeMap<>();
 		private final Map<Address, TiPcodeAbstractInterpreter.CopiedBootTransfer> copiedBootTransfers = new HashMap<>();
@@ -1161,11 +1164,17 @@ public class TiBankSwitchAnalyzer extends AbstractAnalyzer {
 		private int mapperSummaryWork;
 		private long mapperSummaryBudgetExhaustions;
 		private boolean discoveryExpanded;
+		private long mapperSteps;
+		private long mapperStateJoins;
+
+		private record RefinementRound(int round, long mapperMillis, long executionMillis,
+				int mapperStates, long mapperSteps, long mapperStateJoins,
+				long executionStates, long executionSteps, long executionStateJoins) {}
 
 		MapperStateAnalyzer(Program program, TiCalculatorModel model,
 				Map<Address, BankWriteEffect> bankWriteEffects, PcodeValueResolver resolver,
 				boolean tiOsIyConvention, TaskMonitor monitor,
-				MessageLog log) {
+				MessageLog log, TiAnalysisMarkup markup) {
 			this.program = program;
 			this.model = model;
 			this.bankWriteEffects = bankWriteEffects;
@@ -1173,6 +1182,7 @@ public class TiBankSwitchAnalyzer extends AbstractAnalyzer {
 			this.tiOsIyConvention = tiOsIyConvention;
 			this.monitor = monitor;
 			this.log = log;
+			this.markup = markup;
 			listing = program.getListing();
 			disassembler = Disassembler.getDisassembler(program, monitor,
 				message -> log.appendMsg(NAME, message));
@@ -1183,13 +1193,24 @@ public class TiBankSwitchAnalyzer extends AbstractAnalyzer {
 
 		void analyze() throws CancelledException {
 			clearOwnedTailDispatchCalls();
-			clearOwnedComputedFlows();
-			clearPreviousMarkup();
 			accessProperties.clear();
-			discoverMapperStates();
-			TiPcodeAbstractInterpreter abstractInterpreter = runAbstractInterpreter();
-			int rounds = 1;
-			while (rounds < 8 && !abstractInterpreter.wasTruncated()) {
+			List<RefinementRound> profile = new ArrayList<>();
+			TiPcodeAbstractInterpreter abstractInterpreter;
+			while (true) {
+				long roundStart = System.nanoTime();
+				discoverMapperStates();
+				long executionStart = System.nanoTime();
+				abstractInterpreter = runAbstractInterpreter();
+				long executionMillis = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - executionStart);
+				int round = profile.size() + 1;
+				var diagnostics = abstractInterpreter.diagnostics();
+				profile.add(new RefinementRound(round,
+					TimeUnit.NANOSECONDS.toMillis(executionStart - roundStart), executionMillis,
+					states.size(), mapperSteps, mapperStateJoins, diagnostics.get("contextStates"),
+					diagnostics.get("executionSteps"), diagnostics.get("stateJoins")));
+				if (round == 8 || abstractInterpreter.wasTruncated()) {
+					break;
+				}
 				boolean changed = discoveryExpanded;
 				changed |= refineBankWriteEffects(abstractInterpreter);
 				changed |= refineComputedFlows(abstractInterpreter);
@@ -1199,11 +1220,11 @@ public class TiBankSwitchAnalyzer extends AbstractAnalyzer {
 				// The old interpreter's state graph is no longer needed once its facts
 				// have been incorporated. Do not retain two complete graphs during rerun.
 				abstractInterpreter = null;
-				discoverMapperStates();
-				abstractInterpreter = runAbstractInterpreter();
-				rounds++;
 			}
+			int rounds = profile.size();
 			program.getOptions(Program.PROGRAM_INFO).setInt("TI Analysis Refinement Rounds", rounds);
+			program.getOptions(Program.PROGRAM_INFO).setString(REFINEMENT_PROFILE,
+				new Gson().toJson(profile));
 			if (rounds == 8) {
 				log.appendMsg(NAME, "Joint flow/value refinement reached its round limit");
 			}
@@ -1211,6 +1232,15 @@ public class TiBankSwitchAnalyzer extends AbstractAnalyzer {
 				model.resetProgramCounter());
 			program.getOptions(Program.PROGRAM_INFO).setString("TI Abstract Execution Diagnostics",
 				new TreeMap<>(abstractInterpreter.diagnostics()).toString());
+			for (Address site : abstractInterpreter.computedJumpSites()) {
+				Set<String> reasons = frontiers.get(site);
+				if (reasons != null) {
+					reasons.remove("UNKNOWN_COMPUTED_TARGET");
+					if (reasons.isEmpty()) {
+						frontiers.remove(site);
+					}
+				}
+			}
 			abstractInterpreter.flowFrontiers().forEach((address, reasons) ->
 				frontiers.computeIfAbsent(address, k -> new TreeSet<>()).addAll(reasons));
 			if (abstractInterpreter.wasTruncated()) {
@@ -1263,26 +1293,6 @@ public class TiBankSwitchAnalyzer extends AbstractAnalyzer {
 				resolver.budgetExhaustions);
 			program.getOptions(Program.PROGRAM_INFO).setLong("TI Mapper Summary Budget Exhaustions",
 				mapperSummaryBudgetExhaustions);
-		}
-
-		private void clearOwnedComputedFlows() {
-			var owned = TiBankedMemoryAnalysis.stringMap(program, TiBankedMemoryAnalysis.COMPUTED_FLOWS);
-			AddressIterator addresses = owned.getPropertyIterator();
-			while (addresses.hasNext()) {
-				Address source = addresses.next();
-				for (String text : owned.getString(source).split(";")) {
-					Address target = program.getAddressFactory().getAddress(text);
-					for (Reference reference : references.getReferencesFrom(source)) {
-						if (reference.getSource() == SourceType.ANALYSIS &&
-							reference.getOperandIndex() == Reference.MNEMONIC &&
-							reference.getReferenceType() == RefType.COMPUTED_JUMP &&
-							reference.getToAddress().equals(target)) {
-							references.delete(reference);
-						}
-					}
-				}
-			}
-			owned.clear();
 		}
 
 		private void clearOwnedTailDispatchCalls() {
@@ -1345,51 +1355,28 @@ public class TiBankSwitchAnalyzer extends AbstractAnalyzer {
 		}
 
 		private void publishComputedFlows() {
-			var owned = TiBankedMemoryAnalysis.stringMap(program, TiBankedMemoryAnalysis.COMPUTED_FLOWS);
-			for (var entry : syntheticJumpTargets.entrySet()) {
+			for (var entry : qualifiedJumpTargets.entrySet()) {
 				Instruction source = listing.getInstructionAt(entry.getKey());
 				if (source == null || (!TiPcodeAbstractInterpreter.isCpuReturn(source) &&
 					!source.getFlowType().isComputed())) continue;
-				Set<String> created = new TreeSet<>();
 				for (Address target : entry.getValue()) {
 					boolean exists = Arrays.stream(references.getReferencesFrom(entry.getKey()))
 						.anyMatch(r -> r.getToAddress().equals(target) && r.getReferenceType().isFlow());
 					if (!exists) {
-						Reference reference = references.addMemoryReference(entry.getKey(), target,
-							RefType.COMPUTED_JUMP, SourceType.ANALYSIS, Reference.MNEMONIC);
-						references.setPrimary(reference, false);
-						created.add(target.toString());
-					}
-				}
-				if (!created.isEmpty()) owned.add(entry.getKey(), String.join(";", created));
-			}
-			for (var entry : computedFlows.entrySet()) {
-				MapperState state = states.get(entry.getKey());
-				Instruction instruction = listing.getInstructionAt(entry.getKey());
-				if (state == null || instruction == null) {
-					continue;
-				}
-				Set<String> created = new TreeSet<>();
-				for (Address logical : entry.getValue()) {
-					for (Address target : mapTarget(logical, transfer(state, instruction))) {
-						boolean exists = Arrays.stream(references.getReferencesFrom(entry.getKey()))
-							.anyMatch(r -> r.getToAddress().equals(target) && r.getReferenceType().isFlow());
-						if (!exists) {
-							Reference reference = references.addMemoryReference(entry.getKey(), target,
-								RefType.COMPUTED_JUMP, SourceType.ANALYSIS, Reference.MNEMONIC);
+						Reference reference = markup.addReference(entry.getKey(), target,
+							RefType.COMPUTED_JUMP, Reference.MNEMONIC);
+						if (reference != null) {
 							references.setPrimary(reference, false);
-							created.add(target.toString());
 						}
 					}
-				}
-				if (!created.isEmpty()) {
-					owned.add(entry.getKey(), String.join(";", created));
 				}
 			}
 		}
 
 		private void discoverMapperStates() throws CancelledException {
 			discoveryExpanded = false;
+			mapperSteps = 0;
+			mapperStateJoins = 0;
 			states.clear();
 			copiedBootTransfers.clear();
 			frontiers.clear();
@@ -1417,6 +1404,7 @@ public class TiBankSwitchAnalyzer extends AbstractAnalyzer {
 
 			while (!work.isEmpty()) {
 				monitor.checkCancelled();
+				mapperSteps++;
 				Address address = work.removeFirst();
 				queuedMapperWork.remove(address);
 				Instruction instruction = listing.getInstructionAt(address);
@@ -1468,7 +1456,6 @@ public class TiBankSwitchAnalyzer extends AbstractAnalyzer {
 					flowTargets.clear();
 					flowTargets.add(defaultSpace.getAddress(copied.target()));
 				}
-				flowTargets.addAll(computedFlows.getOrDefault(address, Set.of()));
 				for (var flow : syntheticFlows.getOrDefault(address, Map.of()).entrySet()) {
 					disassembleOverlayTarget(flow.getKey());
 					propagate(address, flow.getKey(), flow.getValue());
@@ -1478,6 +1465,9 @@ public class TiBankSwitchAnalyzer extends AbstractAnalyzer {
 				}
 				for (Address target : flowTargets) {
 					List<Address> mappedTargets = mapTarget(target, after);
+					if (instruction.getFlowType().isComputed() && target.getAddressSpace().isOverlaySpace()) {
+						mappedTargets = mappedTargets.contains(target) ? List.of(target) : List.of();
+					}
 					if (mappedTargets.isEmpty()) {
 						frontiers.computeIfAbsent(address, k -> new TreeSet<>()).add("UNKNOWN_TARGET_MAPPING:" + target);
 					}
@@ -1494,7 +1484,7 @@ public class TiBankSwitchAnalyzer extends AbstractAnalyzer {
 		private boolean refineComputedFlows(TiPcodeAbstractInterpreter interpreter) {
 			boolean changed = false;
 			for (var flow : interpreter.syntheticFlows()) {
-				if (flow.publishJump()) syntheticJumpTargets.computeIfAbsent(flow.source(),
+				if (flow.publishJump()) qualifiedJumpTargets.computeIfAbsent(flow.source(),
 					k -> new HashSet<>()).add(flow.target());
 				MapperState incoming = ((ContextMapping) flow.mapping()).state;
 				Map<Address, MapperState> targets = syntheticFlows.computeIfAbsent(flow.source(), k -> new HashMap<>());
@@ -1504,29 +1494,6 @@ public class TiBankSwitchAnalyzer extends AbstractAnalyzer {
 					targets.put(flow.target(), merged);
 					MapperState reached = states.get(flow.target());
 					changed |= reached == null || !reached.merge(atFetch(flow.target(), merged), model).equals(reached);
-				}
-			}
-			var valueFrontiers = interpreter.flowFrontiers();
-			for (var entry : interpreter.computedTargets().entrySet()) {
-				if (!entry.getValue().isEmpty() && !valueFrontiers.getOrDefault(entry.getKey(), Set.of())
-						.contains("UNKNOWN_COMPUTED_TARGET")) {
-					frontiers.getOrDefault(entry.getKey(), new TreeSet<>()).remove("UNKNOWN_COMPUTED_TARGET");
-				}
-				Set<Address> targets = computedFlows.computeIfAbsent(entry.getKey(), k -> new LinkedHashSet<>());
-				Instruction source = listing.getInstructionAt(entry.getKey());
-				MapperState before = states.get(entry.getKey());
-				MapperState incoming = source == null || before == null ? null : transfer(before, source);
-				for (int value : entry.getValue()) {
-					Address target = defaultSpace.getAddress(value);
-					if (!targets.add(target)) continue;
-					List<Address> mapped = incoming == null ? List.of() : mapTarget(target, incoming);
-					// Forward execution already follows the edge inside its calling context.
-					// Re-run the whole interpreter only if mapper reachability can grow.
-					// Still retain the edge for publication and subsequent mapper rounds.
-					changed |= mapped.isEmpty() || mapped.stream().anyMatch(address -> {
-						MapperState previous = states.get(address);
-						return previous == null || !previous.merge(atFetch(address, incoming), model).equals(previous);
-					});
 				}
 			}
 			return changed;
@@ -1594,6 +1561,10 @@ public class TiBankSwitchAnalyzer extends AbstractAnalyzer {
 				return mapped;
 			}
 			@Override
+			public boolean canDecode(Address target) {
+				return canDecodeFetch(target, state);
+			}
+			@Override
 			public List<TiPcodeAbstractInterpreter.MemoryCell> memory(int logical, int size) {
 				return resolveAbstractMemory(state, logical, size);
 			}
@@ -1638,10 +1609,10 @@ public class TiBankSwitchAnalyzer extends AbstractAnalyzer {
 				bankWriteEffects.put(entry.getKey(), refined);
 				Instruction instruction = listing.getInstructionAt(entry.getKey());
 				if (instruction != null) {
-					TiBankSwitchAnalyzer.clearPreviousMarkup(program, instruction);
+					markup.clearReferences(instruction.getMinAddress());
 					ValueSet values = ValueSet.abstractValues(output.values(), output.unknownValue(),
 						"abstract memory/stack value");
-					markupSelections(program, instruction, ports, output.unknownPort(), values,
+					markupSelections(program, markup, instruction, ports, output.unknownPort(), values,
 						selections, refined.restoreKind());
 				}
 				changed = true;
@@ -1905,6 +1876,9 @@ public class TiBankSwitchAnalyzer extends AbstractAnalyzer {
 		private void merge(Address address, MapperState incoming) {
 			incoming = atFetch(address, incoming);
 			MapperState previous = states.get(address);
+			if (previous != null) {
+				mapperStateJoins++;
+			}
 			MapperState merged = previous == null ? incoming : previous.merge(incoming, model);
 			if (!merged.equals(previous)) {
 				states.put(address, merged);
@@ -2281,63 +2255,28 @@ public class TiBankSwitchAnalyzer extends AbstractAnalyzer {
 			LinkedHashSet<String> targets = new LinkedHashSet<>();
 			LinkedHashSet<String> kinds = new LinkedHashSet<>();
 			FlowType encodedType = instruction.getFlowType();
-			if (instruction.getFlows().length == 0 && (encodedType.isCall() || encodedType.isJump())) {
-				for (Address target : instructionFlows(instruction)) {
-					references.addMemoryReference(instruction.getMinAddress(), target, encodedType,
-						SourceType.ANALYSIS, Reference.MNEMONIC);
-				}
-			}
-			for (Reference reference : instruction.getReferencesFrom()) {
-				if (!reference.getReferenceType().isFlow()) {
-					continue;
-				}
-				if (TiPcodeAbstractInterpreter.isCpuReturn(instruction)) continue;
-				Address logical = logicalAddress(reference.getToAddress());
-				if (logical == null) {
-					continue;
-				}
-				int window = (int) (logical.getUnsignedOffset() / TiCalculatorModel.PAGE_SIZE);
-				if (!isSwitchableWindow(window)) {
-					continue;
-				}
-				RefType type = reference.getReferenceType();
-				Set<TiCalculatorModel.Page> pages = state.pages(window);
-				Set<SymbolicMapping> symbolic = state.symbolic(window);
-				List<Reference> mappedReferences = new ArrayList<>();
-				if (pages != null) {
-					for (TiCalculatorModel.Page page : pages) {
-						Address mapped = overlayAddress(window, page, logical);
-						if (mapped == null) {
-							continue;
-						}
-						MemoryBlock block = program.getMemory().getBlock(mapped);
-						targets.add("%s:%04X".formatted(block.getName(),
-							logical.getUnsignedOffset()));
-						// Keep ambiguous, undecoded fetch candidates in the annotation;
-						// publishing executable flow references would ask other analyzers
-						// to disassemble the same speculative cross-bank paths again.
-						if (listing.getInstructionAt(mapped) != null) {
-							mappedReferences.add(addOverlayReference(instruction, reference, mapped));
-						}
+			if (!TiPcodeAbstractInterpreter.isCpuReturn(instruction) && !encodedType.isComputed()) {
+				Address source = instruction.getMinAddress();
+				boolean hasFlow = false;
+				for (Reference reference : instruction.getReferencesFrom()) {
+					RefType type = reference.getReferenceType();
+					if (!type.isFlow()) {
+						continue;
+					}
+					hasFlow = true;
+					if (annotateFlow(source, reference.getToAddress(), type, reference.getOperandIndex(),
+						state, targets, kinds) && reference.getSource() == SourceType.DEFAULT &&
+						reference.getToAddress().getAddressSpace().equals(defaultSpace)) {
+						references.delete(reference);
 					}
 				}
-				for (SymbolicMapping mapping : symbolic) {
-					targets.add("bank[%s,win%d,0x%04X]".formatted(
-						symbolicMappingName(mapping), window, logical.getUnsignedOffset()));
-				}
-				if ((reference.getSource() == SourceType.DEFAULT ||
-					reference.getSource() == SourceType.ANALYSIS) &&
-					reference.getToAddress().getAddressSpace().equals(defaultSpace)) {
-					references.delete(reference);
-				}
-				if (mappedReferences.size() == 1 && symbolic.isEmpty()) {
-					references.setPrimary(mappedReferences.get(0), true);
-				}
-				if (type.isCall()) {
-					kinds.add("call");
-				}
-				else if (type.isFlow()) {
-					kinds.add("flow");
+				if (!hasFlow && (encodedType.isCall() || encodedType.isJump())) {
+					for (Address target : instructionFlows(instruction)) {
+						if (!annotateFlow(source, target, encodedType, Reference.MNEMONIC, state,
+							targets, kinds)) {
+							markup.addReference(source, target, encodedType, Reference.MNEMONIC);
+						}
+					}
 				}
 			}
 
@@ -2352,10 +2291,47 @@ public class TiBankSwitchAnalyzer extends AbstractAnalyzer {
 					String.join(", ", targets) : targets.size() + " candidate overlays";
 				String comment = instruction.getComment(CommentType.EOL);
 				if (comment == null || comment.startsWith(BANK_ACCESS_PREFIX)) {
-					instruction.setComment(CommentType.EOL,
+					markup.setComment(instruction,
 						BANK_ACCESS_PREFIX + String.join("/", kinds) + " -> " + targetText);
 				}
 			}
+		}
+
+		private boolean annotateFlow(Address source, Address target, RefType type, int operand,
+				MapperState state, Set<String> targets, Set<String> kinds) {
+			Address logical = logicalAddress(target);
+			if (logical == null) {
+				return false;
+			}
+			int window = (int) (logical.getUnsignedOffset() / TiCalculatorModel.PAGE_SIZE);
+			if (!isSwitchableWindow(window)) {
+				return false;
+			}
+			Set<TiCalculatorModel.Page> pages = state.pages(window);
+			Set<SymbolicMapping> symbolic = state.symbolic(window);
+			if (pages != null) {
+				for (TiCalculatorModel.Page page : pages) {
+					Address mapped = overlayAddress(window, page, logical);
+					if (mapped == null) {
+						continue;
+					}
+					MemoryBlock block = program.getMemory().getBlock(mapped);
+					targets.add("%s:%04X".formatted(block.getName(), logical.getUnsignedOffset()));
+					// Listing references can ask other analyzers to disassemble their targets.
+					if (listing.getInstructionAt(mapped) != null) {
+						Reference reference = markup.addReference(source, mapped, type, operand);
+						if (reference != null && pages.size() == 1 && symbolic.isEmpty()) {
+							markup.makePrimary(reference);
+						}
+					}
+				}
+			}
+			for (SymbolicMapping mapping : symbolic) {
+				targets.add("bank[%s,win%d,0x%04X]".formatted(
+					symbolicMappingName(mapping), window, logical.getUnsignedOffset()));
+			}
+			kinds.add(type.isCall() ? "call" : "flow");
+			return true;
 		}
 
 		private List<TiBankedMemoryAccessInfo.Access> analyzeMemoryAccesses(
@@ -2687,8 +2663,11 @@ public class TiBankSwitchAnalyzer extends AbstractAnalyzer {
 				RefType type = access.kind() == TiBankedMemoryAccessInfo.Kind.READ ?
 					(access.indirect() ? RefType.READ_IND : RefType.READ) :
 					(access.indirect() ? RefType.WRITE_IND : RefType.WRITE);
-				mappedReferences.add(addOverlayReference(instruction, mapped, type,
-					access.operandIndex()));
+				Reference reference = markup.addReference(instruction.getMinAddress(), mapped, type,
+					access.operandIndex());
+				if (reference != null) {
+					mappedReferences.add(reference);
+				}
 				MemoryBlock block = program.getMemory().getBlock(mapped);
 				targets.add("%s:%04X".formatted(block.getName(), destination.logicalAddress()));
 			}
@@ -2696,7 +2675,7 @@ public class TiBankSwitchAnalyzer extends AbstractAnalyzer {
 				mappedReferences.size() == 1 && access.destinations().stream()
 					.anyMatch(destination -> destination.byteOffset() == 0 &&
 						destination.address(program).equals(mappedReferences.get(0).getToAddress()))) {
-				references.setPrimary(mappedReferences.get(0), true);
+				markup.makePrimary(mappedReferences.get(0));
 			}
 		}
 
@@ -2741,25 +2720,6 @@ public class TiBankSwitchAnalyzer extends AbstractAnalyzer {
 				result.put(window, names);
 			}
 			return result;
-		}
-
-		private Reference addOverlayReference(Instruction instruction, Reference original,
-				Address mapped) {
-			return addOverlayReference(instruction, mapped, original.getReferenceType(),
-				original.getOperandIndex());
-		}
-
-		private Reference addOverlayReference(Instruction instruction, Address mapped, RefType type,
-				int operandIndex) {
-			for (Reference existing : instruction.getReferencesFrom()) {
-				if (existing.getToAddress().equals(mapped) &&
-					existing.getReferenceType().equals(type) &&
-					existing.getOperandIndex() == operandIndex) {
-					return existing;
-				}
-			}
-			return references.addMemoryReference(instruction.getMinAddress(), mapped,
-				type, SourceType.ANALYSIS, operandIndex);
 		}
 
 		private Address logicalAddress(Address address) {
@@ -2815,38 +2775,6 @@ public class TiBankSwitchAnalyzer extends AbstractAnalyzer {
 			}
 		}
 
-		private void clearPreviousMarkup() throws CancelledException {
-			InstructionIterator instructions = listing.getInstructions(true);
-			while (instructions.hasNext()) {
-				monitor.checkCancelled();
-				Instruction instruction = instructions.next();
-				if (!ioStores(program, instruction).isEmpty()) {
-					continue;
-				}
-				String comment = instruction.getComment(CommentType.EOL);
-				if (comment != null && comment.startsWith(BANK_ACCESS_PREFIX)) {
-					instruction.setComment(CommentType.EOL, null);
-				}
-				Set<Integer> affectedOperands = new HashSet<>();
-				for (Reference reference : instruction.getReferencesFrom()) {
-					if (reference.getSource() != SourceType.ANALYSIS) {
-						continue;
-					}
-					MemoryBlock block = program.getMemory().getBlock(reference.getToAddress());
-					if (block != null && block.isOverlay() &&
-						block.getName().matches("WIN[123]_(ROM|RAM)_[0-9A-F]{2}")) {
-						affectedOperands.add(reference.getOperandIndex());
-						references.delete(reference);
-					}
-				}
-				for (Reference reference : instruction.getReferencesFrom()) {
-					if (affectedOperands.contains(reference.getOperandIndex()) &&
-						logicalAddress(reference.getToAddress()) != null) {
-						references.setPrimary(reference, true);
-					}
-				}
-			}
-		}
 	}
 
 	private static final class PcodeValueResolver {

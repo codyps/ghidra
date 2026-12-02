@@ -68,16 +68,22 @@ final class TiPcodeAbstractInterpreter {
 		ExecutionMapping write(Set<Integer> ports, Set<Integer> values, boolean unknownPort,
 			boolean unknownValue);
 		List<Address> targets(Address logical);
+		boolean canDecode(Address target);
 		List<MemoryCell> memory(int logical, int size);
 	}
 
 	record SyntheticFlow(Address source, Address target, ExecutionMapping mapping, boolean publishJump) {}
+	private record ComputedJump(Set<SyntheticFlow> flows, Set<String> frontiers) {}
 	private final Set<SyntheticFlow> syntheticFlows = new HashSet<>();
 	private java.util.function.Function<Address, ExecutionMapping> mappingSeeds;
 	void setMappingSeeds(java.util.function.Function<Address, ExecutionMapping> seeds) {
 		mappingSeeds = seeds;
 	}
-	Set<SyntheticFlow> syntheticFlows() { return Set.copyOf(syntheticFlows); }
+	Set<SyntheticFlow> syntheticFlows() {
+		Set<SyntheticFlow> result = new HashSet<>(syntheticFlows);
+		computedJumps.values().forEach(jump -> result.addAll(jump.flows()));
+		return result;
+	}
 
 	/** Constants and entry-relative affine expressions are the useful address atoms on Z80. */
 	private sealed interface Atom permits ConstantAtom, AffineAtom {
@@ -157,6 +163,7 @@ final class TiPcodeAbstractInterpreter {
 				return this;
 			}
 			LinkedHashSet<Atom> result = new LinkedHashSet<>();
+			boolean lostAtom = false;
 			for (Atom atom : atoms) {
 				if (atom instanceof ConstantAtom constant) {
 					result.add(new ConstantAtom(constant.value() & mask(newSize)));
@@ -164,8 +171,11 @@ final class TiPcodeAbstractInterpreter {
 				else if (newSize >= size) {
 					result.add(atom);
 				}
+				else {
+					lostAtom = true;
+				}
 			}
-			return new Value(result, unknown || result.size() != atoms.size(), newSize);
+			return new Value(result, unknown || lostAtom, newSize);
 		}
 
 		Value extract(int byteOffset, int newSize, boolean bigEndian) {
@@ -177,12 +187,16 @@ final class TiPcodeAbstractInterpreter {
 				return unknown(newSize);
 			}
 			LinkedHashSet<Atom> result = new LinkedHashSet<>();
+			boolean lostAtom = false;
 			for (Atom atom : atoms) {
 				if (atom instanceof ConstantAtom constant) {
 					result.add(new ConstantAtom((constant.value() >>> shift) & mask(newSize)));
 				}
+				else {
+					lostAtom = true;
+				}
 			}
-			return new Value(result, unknown || result.size() != atoms.size(), newSize);
+			return new Value(result, unknown || lostAtom, newSize);
 		}
 
 		Set<Integer> constants16() {
@@ -876,7 +890,7 @@ final class TiPcodeAbstractInterpreter {
 	private final Map<Context, Set<Continuation>> continuations = new HashMap<>();
 	private final Map<Context, Map<Address, AbstractState>> returnSummaries = new HashMap<>();
 	private final Map<String, Set<String>> entryContexts = new HashMap<>();
-	private final Map<Address, Value> computedTargets = new HashMap<>();
+	private final Map<StateKey, ComputedJump> computedJumps = new HashMap<>();
 	private Context currentContext;
 	// A verified, immutable seven-byte boot copy followed immediately by its jump.
 	record CopiedBootTransfer(int source, int destination, int port, int value, int target) {}
@@ -886,6 +900,8 @@ final class TiPcodeAbstractInterpreter {
 		copiedBootTransfers = Map.copyOf(transfers);
 	}
 	private long contextMerges;
+	private long stateJoins;
+	private int executionSteps;
 	private final Map<String, Long> losses = new TreeMap<>();
 	private final Set<Address> unknownReturns = new TreeSet<>();
 	private final Map<AccessKey, Value> pointers = new HashMap<>();
@@ -942,9 +958,9 @@ final class TiPcodeAbstractInterpreter {
 			merge(root, seed, new Context(root.toString(), "root"));
 		}
 
-		int steps = 0;
-		while (!work.isEmpty() && steps++ < MAX_STEPS) {
+		while (!work.isEmpty() && executionSteps < MAX_STEPS) {
 			monitor.checkCancelled();
+			executionSteps++;
 			StateKey key = work.removeFirst();
 			queued.remove(key);
 			Address address = key.address();
@@ -964,18 +980,19 @@ final class TiPcodeAbstractInterpreter {
 		return truncated;
 	}
 
-	Map<Address, Set<Integer>> computedTargets() {
-		Map<Address, Set<Integer>> result = new TreeMap<>();
-		computedTargets.forEach((address, value) -> result.put(address, value.constants16()));
-		return result;
+	Set<Address> computedJumpSites() {
+		Set<Address> sites = new HashSet<>();
+		computedJumps.keySet().forEach(key -> sites.add(key.address()));
+		return sites;
 	}
 
 	Map<Address, Set<String>> flowFrontiers() {
 		Map<Address, Set<String>> result = new TreeMap<>();
-		unknownReturns.forEach(address -> result.put(address, Set.of("UNKNOWN_RETURN_ADDRESS")));
-		computedTargets.forEach((address, value) -> {
-			if (value.hasUnknown() || value.constants16().isEmpty()) {
-				result.put(address, Set.of("UNKNOWN_COMPUTED_TARGET"));
+		unknownReturns.forEach(address ->
+			result.computeIfAbsent(address, k -> new TreeSet<>()).add("UNKNOWN_RETURN_ADDRESS"));
+		computedJumps.forEach((key, jump) -> {
+			if (!jump.frontiers().isEmpty()) {
+				result.computeIfAbsent(key.address(), k -> new TreeSet<>()).addAll(jump.frontiers());
 			}
 		});
 		return result;
@@ -984,7 +1001,8 @@ final class TiPcodeAbstractInterpreter {
 	Map<String, Long> diagnostics() {
 		Map<String, Long> result = new TreeMap<>(Map.of("contextStates", (long) states.size(), "contextMerges", contextMerges,
 			"returnSummaryContexts", (long) returnSummaries.size(),
-			"computedSites", (long) computedTargets.size(), "truncated", truncated ? 1L : 0L));
+			"computedSites", (long) computedJumpSites().size(), "truncated", truncated ? 1L : 0L,
+			"executionSteps", (long) executionSteps, "stateJoins", stateJoins));
 		result.putAll(losses);
 		return result;
 	}
@@ -1322,10 +1340,7 @@ final class TiPcodeAbstractInterpreter {
 						// Export them before the reachable-set gate, just like indirect jumps.
 						// Partial/unknown stacks must not manufacture discovery edges.
 						if (!returned.hasUnknown()) {
-							if (after.mapping == null) {
-								computedTargets.merge(instruction.getMinAddress(), Value.constant(target, 2), Value::merge);
-							}
-							else {
+							if (after.mapping != null) {
 								List<Address> mapped = after.mapping.targets(defaultSpace.getAddress(target));
 								// A joined PC set and a joined bank set are not paired alternatives.
 								// Export only a uniquely qualified destination from this context.
@@ -1348,18 +1363,53 @@ final class TiPcodeAbstractInterpreter {
 		}
 		if (Boolean.FALSE.equals(after.takesConditionalFlow)) return;
 		if (flowType.isComputed() && flowType.isJump()) {
-			Register pc = program.getRegister("PC");
-			if (pc != null) {
-				Value value = after.getVar(pc, Reason.INSPECT);
-				computedTargets.merge(instruction.getMinAddress(), value, Value::merge);
-				for (int target : value.constants16()) {
-					propagate(defaultSpace.getAddress(target), after);
-				}
-			}
+			propagateComputedJump(instruction, after);
 		}
 		for (Address target : flowTargets(instruction)) {
-			propagate(target, after);
+			propagate(target, after, flowType.isComputed());
 		}
+	}
+
+	private void propagateComputedJump(Instruction instruction, AbstractState state) {
+		Register pc = program.getRegister("PC");
+		if (pc == null) {
+			return;
+		}
+		Value value = state.getVar(pc, Reason.INSPECT);
+		Set<Integer> targets = value.constants16();
+		Set<SyntheticFlow> flows = new HashSet<>();
+		Set<String> frontiers = new TreeSet<>();
+		if (value.hasUnknown() || targets.isEmpty() || targets.size() != value.atoms().size()) {
+			frontiers.add("UNKNOWN_COMPUTED_TARGET");
+		}
+		for (int target : targets) {
+			Address logical = defaultSpace.getAddress(target);
+			if (state.mapping == null) {
+				propagate(logical, state);
+				continue;
+			}
+			List<Address> mapped = state.mapping.targets(logical);
+			if (mapped.isEmpty()) {
+				frontiers.add("UNKNOWN_TARGET_MAPPING:" + logical);
+				continue;
+			}
+			// A joined set of logical PCs and a joined set of banks carry no pairing.
+			if (!value.isOnlyConstant() && mapped.size() > 1) {
+				frontiers.add("AMBIGUOUS_COMPUTED_TARGET_MAPPING:" + logical);
+				continue;
+			}
+			for (Address physical : mapped) {
+				if (mapped.size() > 1 && !state.mapping.canDecode(physical)) {
+					frontiers.add("AMBIGUOUS_COMPUTED_TARGET_MAPPING:" + logical);
+					continue;
+				}
+				flows.add(new SyntheticFlow(instruction.getMinAddress(), physical,
+					state.mapping.atFetch(physical), true));
+				propagateMapped(physical, state);
+			}
+		}
+		computedJumps.put(new StateKey(instruction.getMinAddress(), currentContext),
+			new ComputedJump(flows, frontiers));
 	}
 
 	private void applyReturn(Continuation continuation, AbstractState returned) {
@@ -1392,19 +1442,34 @@ final class TiPcodeAbstractInterpreter {
 	}
 
 	private void propagate(Address address, AbstractState state) {
+		propagate(address, state, false);
+	}
+
+	private void propagate(Address address, AbstractState state, boolean qualifiedOverlay) {
 		if (address == null) {
 			return;
 		}
-		for (Address mapped : flowTargets(state, address)) {
-			if (reachable.contains(mapped) && listing.getInstructionAt(mapped) != null) {
-				merge(mapped, state, currentContext);
-			}
+		for (Address mapped : flowTargets(state, address, qualifiedOverlay)) {
+			propagateMapped(mapped, state);
+		}
+	}
+
+	private void propagateMapped(Address mapped, AbstractState state) {
+		if (reachable.contains(mapped) && listing.getInstructionAt(mapped) != null) {
+			merge(mapped, state, currentContext);
 		}
 	}
 
 	private List<Address> flowTargets(AbstractState state, Address target) {
+		return flowTargets(state, target, false);
+	}
+
+	private List<Address> flowTargets(AbstractState state, Address target, boolean qualifiedOverlay) {
 		if (state.mapping == null) return flowResolver.apply(state.instruction, target);
 		List<Address> mapped = state.mapping.targets(target);
+		if (qualifiedOverlay && target.getAddressSpace().isOverlaySpace()) {
+			mapped = mapped.contains(target) ? List.of(target) : List.of();
+		}
 		if (mapped.size() == 1 && !reachable.contains(mapped.get(0))) {
 			// Calls, branches and matched returns need the same qualified discovery
 			// edge as stack-built jumps. Do not require speculative mapper decoding
@@ -1422,6 +1487,9 @@ final class TiPcodeAbstractInterpreter {
 		if (incoming.mapping != null) incoming.mapping = incoming.mapping.atFetch(address);
 		StateKey key = new StateKey(address, context);
 		AbstractState previous = states.get(key);
+		if (previous != null) {
+			stateJoins++;
+		}
 		AbstractState merged = previous == null ? incoming : previous.merge(incoming);
 		// Conditional instructions also propagate the pre-instruction state. Its
 		// source must survive joins, just like the post-instruction execution state.

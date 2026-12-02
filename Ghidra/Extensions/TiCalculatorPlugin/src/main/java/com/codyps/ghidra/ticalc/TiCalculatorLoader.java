@@ -336,6 +336,10 @@ public class TiCalculatorLoader extends AbstractProgramWrapperLoader {
 			return;
 		}
 		try {
+			for (var port : model.peripheralPorts().entrySet()) {
+				program.getSymbolTable().createLabel(io.getAddress(port.getKey()), port.getValue(),
+					null, ghidra.program.model.symbol.SourceType.IMPORTED);
+			}
 			switch (model) {
 				case TI82, TI83 -> {
 					if (model == TiCalculatorModel.TI83) {

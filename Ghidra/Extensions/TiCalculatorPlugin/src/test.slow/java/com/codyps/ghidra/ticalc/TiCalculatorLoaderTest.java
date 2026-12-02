@@ -17,19 +17,235 @@ package com.codyps.ghidra.ticalc;
 
 import static org.junit.Assert.*;
 
+import java.nio.file.Path;
 import java.util.Arrays;
+import java.util.List;
 
 import org.junit.Test;
 
 import ghidra.app.cmd.disassemble.DisassembleCommand;
+import ghidra.app.util.importer.MessageLog;
 import ghidra.app.util.importer.ProgramLoader;
 import ghidra.app.util.opinion.LoadResults;
+import ghidra.program.model.address.AddressSet;
 import ghidra.program.model.listing.*;
 import ghidra.program.model.mem.*;
 import ghidra.program.model.pcode.PcodeOp;
+import ghidra.program.model.symbol.RefType;
+import ghidra.program.model.symbol.Reference;
 import ghidra.test.AbstractGhidraHeadedIntegrationTest;
+import ghidra.util.task.TaskMonitor;
 
 public class TiCalculatorLoaderTest extends AbstractGhidraHeadedIntegrationTest {
+	@Test
+	public void resolvesTi84PlusLinkAndUsb() throws Exception {
+		assertTi84LinkRom("ti84pb100v255mp.bin", "3C", "35", "36", "3F",
+			0x2e0b, 0x6f19, 0x54d3);
+	}
+
+	@Test
+	public void resolvesTi84PlusSilverEditionLinkAndUsb() throws Exception {
+		assertTi84LinkRom("ti84sev241.bin", "7C", "74", "76", "7F",
+			0x2e33, 0x6ed7, 0x54cc);
+	}
+
+	private void assertTi84LinkRom(String romFile, String linkPage, String usbPage, String protocolPage,
+			String bootPage, int bridgeOffset, int versionCallOffset, int directoryOffset) throws Exception {
+		String configured = System.getenv("TI_Z80_ROMS");
+		org.junit.Assume.assumeNotNull(configured);
+		Path rom = Path.of(configured, romFile);
+		org.junit.Assume.assumeTrue(java.nio.file.Files.isRegularFile(rom));
+		try (var results = ProgramLoader.builder().source(rom.toFile())
+			.language("z80:LE:16:default").loaders(TiCalculatorLoader.class).load()) {
+			Program program = results.getPrimaryDomainObject(this);
+			int tx = program.startTransaction("Discover TI-84 Plus link and USB code");
+			try {
+				var analyzer = new Ti84PlusLinkServiceAnalyzer();
+				var log = new MessageLog();
+				assertTrue(analyzer.canAnalyze(program));
+				assertFalse(analyzer.getDefaultEnablement(program));
+				assertFalse(new Ti83PseLinkServiceAnalyzer().canAnalyze(program));
+				boolean found = analyzer.added(program, program.getMemory(), TaskMonitor.DUMMY, log);
+				assertTrue(log.toString(), found);
+				var factory = program.getAddressFactory();
+				var listing = program.getListing();
+				var references = program.getReferenceManager();
+				var bridge = factory.getDefaultAddressSpace().getAddress(bridgeOffset);
+				var bridgeTarget = factory.getAddress("WIN1_ROM_" + usbPage + "::4280");
+				assertNull(listing.getInstructionAt(bridge).getFallThrough());
+				assertEquals(2, listing.getDataAt(bridge.add(3)).getLength());
+				assertEquals(1, listing.getDataAt(bridge.add(5)).getLength());
+				assertEquals(RefType.COMPUTED_CALL,
+					references.getReference(bridge, bridgeTarget, Reference.MNEMONIC).getReferenceType());
+
+				var version = factory.getAddress("WIN1_ROM_%s::%04x".formatted(linkPage, versionCallOffset));
+				var versionTarget = factory.getAddress("WIN1_ROM_" + bootPage + "::477c");
+				assertEquals(version.add(3), listing.getInstructionAt(version).getFallThrough());
+				assertEquals(RefType.COMPUTED_CALL,
+					references.getReference(version, versionTarget, Reference.MNEMONIC).getReferenceType());
+
+				var dispatch = factory.getAddress("WIN1_ROM_" + protocolPage + "::40a7");
+				var directory = factory.getAddress("WIN1_ROM_%s::%04x".formatted(protocolPage, directoryOffset));
+				assertEquals("UsbGetDirectory", program.getSymbolTable().getPrimarySymbol(directory).getName());
+				assertFalse(program.getSymbolTable().isExternalEntryPoint(directory));
+				assertEquals(RefType.COMPUTED_JUMP,
+					references.getReference(dispatch, directory, Reference.MNEMONIC).getReferenceType());
+
+				var fifo = factory.getAddressSpace("io").getAddress(0xa2);
+				var write = factory.getAddress("WIN1_ROM_" + usbPage + "::4e1f");
+				assertEquals("USB_FIFO_2", program.getSymbolTable().getPrimarySymbol(fifo).getName());
+				assertTrue(new TiBankSwitchAnalyzer().added(program, new AddressSet(write),
+					TaskMonitor.DUMMY, log));
+				assertEquals(RefType.WRITE, references.getReference(write, fifo, 0).getReferenceType());
+			}
+			finally {
+				program.endTransaction(tx, false);
+				program.release(this);
+			}
+		}
+	}
+
+	@Test
+	public void resolvesTi83PlusSilverEditionLinkBankCalls() throws Exception {
+		String configured = System.getenv("TI_Z80_ROMS");
+		org.junit.Assume.assumeNotNull(configured);
+		Path rom = Path.of(configured, "ti83psev116.bin");
+		org.junit.Assume.assumeTrue(java.nio.file.Files.isRegularFile(rom));
+		try (var results = ProgramLoader.builder().source(rom.toFile())
+			.language("z80:LE:16:default").loaders(TiCalculatorLoader.class).load()) {
+			Program program = results.getPrimaryDomainObject(this);
+			int tx = program.startTransaction("Discover TI-83 Plus Silver Edition link code");
+			try {
+				var analyzer = new Ti83PseLinkServiceAnalyzer();
+				var log = new MessageLog();
+				assertTrue(analyzer.canAnalyze(program));
+				assertFalse(analyzer.getDefaultEnablement(program));
+				boolean found = analyzer.added(program, program.getMemory(), TaskMonitor.DUMMY, log);
+				assertTrue(log.toString(), found);
+				var factory = program.getAddressFactory();
+				var call = factory.getAddress("WIN1_ROM_7C::514d");
+				var target = factory.getAddress("WIN1_ROM_7F::46c9");
+				var listing = program.getListing();
+				assertEquals(call.add(3), listing.getInstructionAt(call).getFallThrough());
+				assertNull(listing.getInstructionAt(call.add(1)));
+				assertEquals(2, listing.getDataAt(call.add(1)).getLength());
+				assertEquals(RefType.COMPUTED_CALL, program.getReferenceManager()
+					.getReference(call, target, Reference.MNEMONIC).getReferenceType());
+				var poll = factory.getAddress("WIN1_ROM_7C::707f");
+				var linkPort = factory.getAddressSpace("io").getAddress(0);
+				assertEquals("LinkPollHardware",
+					program.getSymbolTable().getPrimarySymbol(poll).getName());
+				assertFalse(program.getSymbolTable().isExternalEntryPoint(poll));
+				assertTrue(new TiBankSwitchAnalyzer().added(program, new AddressSet(poll),
+					TaskMonitor.DUMMY, log));
+				assertEquals(RefType.READ, program.getReferenceManager()
+					.getReference(poll, linkPort, 1).getReferenceType());
+			}
+			finally {
+				program.endTransaction(tx, false);
+				program.release(this);
+			}
+		}
+	}
+
+	@Test
+	public void discoversLinkRoutinesInBothTi85FirmwareFamilies() throws Exception {
+		String configured = System.getenv("TI_Z80_ROMS");
+		org.junit.Assume.assumeNotNull(configured);
+		for (String version : List.of("30a", "40", "50", "60", "80", "90", "100")) {
+			Path rom = Path.of(configured, "ti85", "ti85v" + version + ".bin");
+			if (!java.nio.file.Files.isRegularFile(rom)) {
+				continue;
+			}
+			try (var results = ProgramLoader.builder().source(rom.toFile())
+				.language("z80:LE:16:default").loaders(TiCalculatorLoader.class).load()) {
+				Program program = results.getPrimaryDomainObject(this);
+				int tx = program.startTransaction("Discover TI-85 link services");
+				try {
+					var analyzer = new Ti85LinkServiceAnalyzer();
+					assertFalse(analyzer.getDefaultEnablement(program));
+					assertTrue(analyzer.canAnalyze(program));
+					assertFalse(new Ti86LinkServiceAnalyzer().canAnalyze(program));
+					var log = new MessageLog();
+					assertTrue(log.toString(),
+						analyzer.added(program, program.getMemory(), TaskMonitor.DUMMY, log));
+					var factory = program.getAddressFactory();
+					boolean hasVariableRequest = version.equals("90") || version.equals("100");
+					var poll = factory.getAddress(hasVariableRequest ?
+						"WIN1_ROM_05::6ae8" : "WIN1_ROM_05::6ba9");
+					var symbols = program.getSymbolTable();
+					assertEquals("LinkPollSilent", symbols.getPrimarySymbol(poll).getName());
+					assertFalse(symbols.isExternalEntryPoint(poll));
+					var gateway = symbols.getSymbols("LinkPollGateway").next().getAddress();
+					assertEquals(FlowOverride.CALL_RETURN,
+						program.getListing().getInstructionAt(gateway).getFlowOverride());
+					assertEquals(RefType.COMPUTED_JUMP, program.getReferenceManager()
+						.getReference(gateway, poll, Reference.MNEMONIC).getReferenceType());
+					assertEquals(hasVariableRequest,
+						symbols.getSymbols("LinkRequestVariableGateway").hasNext());
+					var linkPort = factory.getAddressSpace("io").getAddress(7);
+					assertEquals("LINK_PORT", symbols.getPrimarySymbol(linkPort).getName());
+					assertTrue(new TiBankSwitchAnalyzer().added(program, new AddressSet(poll),
+						TaskMonitor.DUMMY, log));
+					assertEquals(RefType.READ, program.getReferenceManager()
+						.getReference(poll.add(7), linkPort, 1).getReferenceType());
+				}
+				finally {
+					program.endTransaction(tx, false);
+					program.release(this);
+				}
+			}
+		}
+	}
+
+	@Test
+	public void discoversLinkRoutinesInConfiguredTi86Roms() throws Exception {
+		String configured = System.getenv("TI_Z80_ROMS");
+		org.junit.Assume.assumeNotNull(configured);
+		for (int version = 12; version <= 16; version++) {
+			Path rom = Path.of(configured, "ti86", "ti86v" + version + ".bin");
+			if (!java.nio.file.Files.isRegularFile(rom)) {
+				continue;
+			}
+			try (var results = ProgramLoader.builder().source(rom.toFile())
+				.language("z80:LE:16:default").loaders(TiCalculatorLoader.class).load()) {
+				Program program = results.getPrimaryDomainObject(this);
+				int tx = program.startTransaction("Discover verified link routines");
+				try {
+					var analyzer = new Ti86LinkServiceAnalyzer();
+					assertFalse(analyzer.getDefaultEnablement(program));
+					assertTrue(analyzer.canAnalyze(program));
+					var log = new MessageLog();
+					assertTrue(log.toString(),
+						analyzer.added(program, program.getMemory(), TaskMonitor.DUMMY, log));
+					var factory = program.getAddressFactory();
+					var linkPort = factory.getAddressSpace("io").getAddress(7);
+					assertEquals("LINK_PORT", program.getSymbolTable().getPrimarySymbol(linkPort).getName());
+					var poll = factory.getAddress(version == 12 ?
+						"WIN1_ROM_09::484d" : "WIN1_ROM_09::4855");
+					assertEquals("LinkPollSilent", program.getSymbolTable().getPrimarySymbol(poll).getName());
+					assertFalse(program.getSymbolTable().isExternalEntryPoint(poll));
+					var incoming = program.getReferenceManager().getReferencesTo(poll);
+					assertTrue(incoming.hasNext());
+					var gateway = incoming.next();
+					assertEquals(factory.getDefaultAddressSpace(), gateway.getFromAddress().getAddressSpace());
+					assertEquals(RefType.COMPUTED_JUMP, gateway.getReferenceType());
+					var gatewayCall = program.getListing().getInstructionAt(gateway.getFromAddress());
+					assertEquals(FlowOverride.CALL_RETURN, gatewayCall.getFlowOverride());
+					assertNull(gatewayCall.getFallThrough());
+					assertTrue(new TiBankSwitchAnalyzer().added(program, new AddressSet(poll),
+						TaskMonitor.DUMMY, log));
+					assertEquals(RefType.READ, program.getReferenceManager()
+						.getReference(poll.add(11), linkPort, 1).getReferenceType());
+				}
+				finally {
+					program.endTransaction(tx, false);
+					program.release(this);
+				}
+			}
+		}
+	}
+
 	@Test
 	public void shiftedInputDiagnosticIsHashSpecificAndInstructive() {
 		String error = TiCalculatorLoader.knownInputError(

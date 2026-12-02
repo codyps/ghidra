@@ -26,6 +26,7 @@ import ghidra.app.cmd.function.CreateFunctionCmd;
 import ghidra.app.util.importer.MessageLog;
 import ghidra.program.model.address.*;
 import ghidra.program.model.listing.*;
+import ghidra.program.model.symbol.RefType;
 import ghidra.program.model.symbol.Reference;
 import ghidra.program.model.symbol.SourceType;
 import ghidra.test.AbstractGhidraHeadedIntegrationTest;
@@ -64,6 +65,63 @@ public class TiBankSwitchAnalyzerTest extends AbstractGhidraHeadedIntegrationTes
 		assertEquals(overlay.getStart(), references[0].getToAddress());
 		assertEquals("TI bank port 0x05 = 0x03 -> WIN1_ROM_03",
 			out.getComment(CommentType.EOL));
+	}
+
+	@Test
+	public void referencesTi86LinkPortForImmediateAndResolvedRegisterIo() throws Exception {
+		byte[] bytes = { (byte) 0xed, 0x78, 0x0e, 7, (byte) 0xed, 0x78, (byte) 0xed, 0x79,
+			(byte) 0xdb, 7, (byte) 0xd3, 7, (byte) 0xc9 };
+		Address start = installCode(bytes, "TI-86");
+		Address linkPort = program.getAddressFactory().getAddressSpace("io").getAddress(7);
+		analyze(start, bytes.length);
+		var references = program.getReferenceManager();
+		assertNull(references.getReference(start, linkPort, Reference.MNEMONIC));
+		assertEquals(RefType.READ,
+			references.getReference(start.add(4), linkPort, Reference.MNEMONIC).getReferenceType());
+		assertEquals(RefType.WRITE,
+			references.getReference(start.add(6), linkPort, Reference.MNEMONIC).getReferenceType());
+		assertEquals(RefType.READ,
+			references.getReference(start.add(8), linkPort, 1).getReferenceType());
+		assertEquals(RefType.WRITE,
+			references.getReference(start.add(10), linkPort, 0).getReferenceType());
+	}
+
+	@Test
+	public void rerunKeepsExistingCommentsAndReferencesAndRefreshesOwnedMarkup() throws Exception {
+		byte[] bytes = { 0x3e, 3, (byte) 0xd3, 5, 0x3a, 0x10, 0x40, (byte) 0xc9 };
+		Address start = installCode(bytes, "TI-86");
+		Address window = start.add(0x4000);
+		var bank3 = program.getMemory().createInitializedBlock("WIN1_ROM_03",
+			window, 0x4000, (byte) 0, TaskMonitor.DUMMY, true);
+		var bank4 = program.getMemory().createInitializedBlock("WIN1_ROM_04",
+			window, 0x4000, (byte) 0, TaskMonitor.DUMMY, true);
+		AddressSet code = new AddressSet(start, start.add(bytes.length - 1));
+		assertTrue(new DisassembleCommand(code, code).applyTo(program));
+		var listing = program.getListing();
+		var references = program.getReferenceManager();
+		Address output = start.add(2);
+		Address read = start.add(4);
+		Address unrelated = bank4.getStart().add(0x24);
+		listing.getInstructionAt(output).setComment(CommentType.EOL, "TI bank notes from my testing");
+		var existing = references.addMemoryReference(read, unrelated, RefType.DATA, SourceType.ANALYSIS, 1);
+		references.setPrimary(existing, true);
+
+		analyze(start, bytes.length);
+		assertEquals("TI bank notes from my testing",
+			listing.getInstructionAt(output).getComment(CommentType.EOL));
+		assertTrue(references.getReference(read, unrelated, 1).isPrimary());
+		assertNotNull(references.getReference(read, bank3.getStart().add(0x10), 1));
+		listing.getInstructionAt(read).setComment(CommentType.EOL, "TI banked notes I added");
+
+		listing.clearCodeUnits(start, start.add(1), false);
+		program.getMemory().setByte(start.add(1), (byte) 4);
+		analyze(start, bytes.length);
+		assertEquals("TI bank notes from my testing",
+			listing.getInstructionAt(output).getComment(CommentType.EOL));
+		assertEquals("TI banked notes I added", listing.getInstructionAt(read).getComment(CommentType.EOL));
+		assertTrue(references.getReference(read, unrelated, 1).isPrimary());
+		assertNull(references.getReference(read, bank3.getStart().add(0x10), 1));
+		assertNotNull(references.getReference(read, bank4.getStart().add(0x10), 1));
 	}
 
 	@Test
@@ -1673,6 +1731,77 @@ public class TiBankSwitchAnalyzerTest extends AbstractGhidraHeadedIntegrationTes
 			r.getToAddress().equals(start.add(5))));
 		assertEquals(1, Arrays.stream(jump.getReferencesFrom()).filter(r ->
 			r.getToAddress().equals(start.add(8)) && r.getReferenceType().isFlow()).count());
+	}
+
+	@Test
+	public void computedJumpKeepsCallerBankPairedWithTarget() throws Exception {
+		byte[] bytes = new byte[0x101];
+		Arrays.fill(bytes, (byte) 0xc9);
+		// The two sides of JR Z select a bank and load HL, then use separate call sites.
+		byte[] callers = { 0x31, 0, (byte) 0xd0, (byte) 0xdb, 1, (byte) 0xb7, 0x28, 11,
+			0x3e, 3, (byte) 0xd3, 5, 0x21, 0x10, 0x40, (byte) 0xcd, 0, 1, (byte) 0xc9,
+			0x3e, 4, (byte) 0xd3, 5, 0x21, 0x20, 0x40, (byte) 0xcd, 0, 1, (byte) 0xc9 };
+		System.arraycopy(callers, 0, bytes, 0, callers.length);
+		bytes[0x100] = (byte) 0xe9; // JP (HL)
+		Address start = installCode(bytes, "TI-86");
+		Address window = start.add(0x4000);
+		Address bank3 = program.getMemory().createInitializedBlock("WIN1_ROM_03",
+			window, 0x4000, (byte) 0xc9, TaskMonitor.DUMMY, true).getStart();
+		Address bank4 = program.getMemory().createInitializedBlock("WIN1_ROM_04",
+			window, 0x4000, (byte) 0xc9, TaskMonitor.DUMMY, true).getStart();
+		program.getMemory().createUninitializedBlock("RESET_WIN3_RAM_00", start.add(0xc000),
+			0x4000, false).setWrite(true);
+		analyze(start, bytes.length);
+
+		var listing = program.getListing();
+		var jump = listing.getInstructionAt(start.add(0x100));
+		assertEquals(Set.of(bank3.add(0x10), bank4.add(0x20)),
+			Arrays.stream(jump.getReferencesFrom()).filter(r -> r.getReferenceType().isFlow())
+				.map(Reference::getToAddress).collect(java.util.stream.Collectors.toSet()));
+		assertNotNull(listing.getInstructionAt(bank3.add(0x10)));
+		assertNotNull(listing.getInstructionAt(bank4.add(0x20)));
+		assertNull(listing.getInstructionAt(bank3.add(0x20)));
+		assertNull(listing.getInstructionAt(bank4.add(0x10)));
+		var info = program.getOptions(Program.PROGRAM_INFO);
+		var profile = com.google.gson.JsonParser.parseString(
+			info.getString(TiBankSwitchAnalyzer.REFINEMENT_PROFILE, "[]")).getAsJsonArray();
+		assertEquals(info.getInt("TI Analysis Refinement Rounds", 0), profile.size());
+		assertTrue(profile.get(0).getAsJsonObject().get("executionSteps").getAsLong() > 0);
+	}
+
+	@Test
+	public void computedJumpWithUnpairedValuesAndBanksRemainsUnresolved() throws Exception {
+		assertUnpairedComputedJump(false);
+	}
+
+	@Test
+	public void computedJumpWithSymbolicAlternativeKeepsUnknownFrontier() throws Exception {
+		assertUnpairedComputedJump(true);
+	}
+
+	private void assertUnpairedComputedJump(boolean symbolicAlternative) throws Exception {
+		// The two sides of JR Z join at the same JP (HL) in one execution context.
+		byte[] bytes = { (byte) 0xdb, 1, (byte) 0xb7, 0x28, 9,
+			0x3e, 3, (byte) 0xd3, 5, 0x21, 0x10, 0x40, 0x18, 7,
+			0x3e, 4, (byte) 0xd3, 5, 0x21, 0x20, 0x40, (byte) 0xe9 };
+		if (symbolicAlternative) {
+			Arrays.fill(bytes, 18, 21, (byte) 0); // Leave HL at its entry value on this path.
+		}
+		Address start = installCode(bytes, "TI-86");
+		Address window = start.add(0x4000);
+		program.getMemory().createInitializedBlock("WIN1_ROM_03",
+			window, 0x4000, (byte) 0xc9, TaskMonitor.DUMMY, true);
+		program.getMemory().createInitializedBlock("WIN1_ROM_04",
+			window, 0x4000, (byte) 0xc9, TaskMonitor.DUMMY, true);
+		analyze(start, bytes.length);
+
+		Address jump = start.add(21);
+		assertFalse(Arrays.stream(program.getListing().getInstructionAt(jump).getReferencesFrom())
+			.anyMatch(r -> r.getReferenceType().isFlow()));
+		String frontiers = program.getUsrPropertyManager()
+			.getStringPropertyMap(TiBankedMemoryAnalysis.FLOW_FRONTIERS).getString(jump);
+		assertTrue(frontiers.contains("AMBIGUOUS_COMPUTED_TARGET_MAPPING"));
+		assertEquals(symbolicAlternative, frontiers.contains("UNKNOWN_COMPUTED_TARGET"));
 	}
 
 	@Test

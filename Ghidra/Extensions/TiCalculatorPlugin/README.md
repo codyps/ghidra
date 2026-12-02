@@ -2,7 +2,43 @@
 
 Imports raw ROM or flash dumps from Z80-based TI-81, TI-82, TI-83, TI-85,
 TI-86, TI-83 Plus, TI-84 Plus, TI-83 Plus Silver Edition, and TI-84 Plus
-Silver Edition calculators.
+Silver Edition calculators. The TI-84 Plus CE has a separate eZ80 flash loader.
+
+## Motorola 68000 calculators
+
+The **TI 68k Calculator Firmware** loader supports TI-92, TI-92 Plus, TI-89,
+TI-89 Titanium, and Voyage 200. See the [import guide and tested firmware versions](TI68K.md).
+
+## TI-84 Plus CE
+
+From the installed `TiCalculatorPlugin` directory (or the extension directory
+in a source checkout), run the following once and restart Ghidra. The script
+installs the tested revision of the [eZ80 language module](https://github.com/rpitasky/ez80-ghidra-extension/tree/fbbc44d7b27b61835530ef03c5396634089d7a09).
+Skip this step if that language is already installed.
+
+```sh
+sh scripts/install-ce-language.sh
+```
+
+Import a **4 MiB raw flash dump** or a **CE basecode OS update (.8eu)** and select **TI-84 Plus CE Flash**. For
+headless import, use the following command with your project and image paths.
+
+```sh
+analyzeHeadless /path/to/projects CE -import /path/to/ce.rom \
+  -loader Ti84CeLoader -processor ez80:LE:24:default
+```
+
+For raw flash, analysis starts at `RESET_ENTRY` in short mode. A long jump can switch
+disassembly into 24-bit ADL mode. Flash occupies `000000–3FFFFF`, RAM
+`D00000–D3FFFF`, and video RAM `D40000–D657FF`. The flash bytes retain
+their file offsets. RAM and VRAM start uninitialized. For a binary CE OS update, the loader maps only the program-image field at
+`020100`, seeds ADL disassembly at the OS jump table, and labels the boot,
+interrupt and USB API entries that jump into the mapped image. Run the real
+firmware regression with `TI84CE_OS_585` set to the path of TI's 5.8.5.0074
+update and `./gradlew :TiCalculatorPlugin:integrationTest --tests '*Ti84CeLoaderTest'`
+from the Ghidra checkout. [CE hardware memory map](https://ce-programming.github.io/toolchain/v10.1/static/hardware.html)
+
+## Classic Z80 calculators
 
 The loader creates the calculator's reset-time 64 KiB map plus named overlay
 blocks for every ROM and RAM page that can occupy a switchable 16 KiB window.
@@ -126,10 +162,14 @@ Context overflow merges callers conservatively. Mapper state is still joined by
 instruction, so this does not promise unique banks for every caller context.
 
 Mapper/value refinement and computed-jump discovery iterate together, bounded at
-eight rounds. Recovered targets are published as non-primary computed-flow
-references for other Ghidra consumers; an ownership ledger allows reruns to remove
-only this analyzer's references, preserving user-owned flows. Discovery does not
-emulate runtime-generated code or prove that an enumerated target set is exhaustive.
+eight rounds. Computed jumps carry their physical destinations from the execution
+context that recovered them. A join that loses the pairing between logical
+targets and bank choices is reported as an unresolved frontier. Recovered targets
+are published as non-primary computed-flow references. Reruns refresh tracked TI
+comments and references, preserving edited comments and pre-existing references.
+Existing programs may still contain older TI markup from before ownership was
+recorded. Discovery does not emulate runtime-generated code or prove that an
+enumerated target set is exhaustive.
 
 RAM windows share canonical physical backing blocks, while CPU addresses remain
 separate disassembly views. Mapper-qualified abstract memory uses physical RAM
@@ -157,6 +197,47 @@ are masked by the supported flash chip capacities; original TI-83 Plus port
 aliases retain their ordinary mapper semantics. Proved synthetic RET targets
 participate in joint mapper/control-flow refinement, without assuming an unknown
 stack contains a valid return continuation.
+
+## Link services
+
+Enable **TI-84 Plus Link Services** to trace the monochrome TI-84 Plus and
+TI-84 Plus Silver Edition. The analyzer resolves `B_CALL` selectors through
+the OS and boot tables using the model's Flash page mask. It follows the
+fixed-ROM USB `B_JUMP` bridges, marks their inline address and page operands,
+and adds references from the DUSB indirect branch to the handlers in the
+three firmware command tables. Start at `LinkPollSilent` for D-BUS,
+`UsbPollCommands` for DUSB, or `UsbReceiveOs` for the USB boot receiver.
+The loader labels the link-assist and USB controller ports. Use **TI Calculator
+Bank Switches** to find their read/write references. The ROM tests cover
+the TI-84 Plus 2.55MP and Silver Edition 2.41.
+
+Enable **TI-83 Plus SE Link Services** to analyze the Silver Edition link
+implementation in `WIN1_ROM_7C`. The analyzer verifies the `RST 28h` dispatcher
+and reads the OS and boot call tables in pages `7B` and `7F`. It discovers
+link routines, marks inline `B_CALL` selectors as data, and adds references to
+their bank-qualified targets. It leaves existing code and user flow overrides
+in place. The loader labels `io:0000` as `LINK_PORT` and adds link-assist
+labels at `io:0008` through `io:000D` for this model.
+
+Enable **TI-85 Link Services** to find the stock TI-85 implementation in
+`WIN1_ROM_05`. It identifies the byte I/O, packet, manual send and receive,
+backup, and screenshot routines in both stock firmware families. On ROM 9.0
+and 10.0 it also labels the named and indexed variable service gateways.
+
+Enable **TI-86 Link Services** in the analyzer options to find the stock
+TI-86 link implementation in `WIN1_ROM_09`. The analyzer checks the banked
+routine signatures and the fixed-ROM bank-call trampoline and gateways
+before adding labels and disassembling the service code. Start at
+`LinkPollSilent` for the wire command dispatcher, `LinkSendByte` and
+`LinkReceiveByte` for the bit handshake, or `LinkIndexedApi` for the separate
+on-calculator service table. This analysis is opt-in. Its service labels
+do not mark the routines as reset or interrupt entry points.
+
+The loader labels the TI-85 and TI-86 hardware port `io:0007` as `LINK_PORT`. The
+**TI Calculator Bank Switches** analyzer adds read/write cross-references
+for immediate port operands and for register operands that resolve to this
+port. Open the port's incoming references to find the link line polling and
+driving instructions.
 
 ## Validation
 
@@ -193,8 +274,7 @@ TI-81's 8 KiB RAM mirror is represented with a byte-mapped block. The flash
 models use their reset-time top-of-flash map and expose ports 4 through 7 with
 model-specific ROM/RAM page decoding. Their mapper state retains the port 5/6/7
 page latches and port 4 mode bit, allowing a mode change to recompute all three
-windows instead of erasing otherwise known pages. TI-73, TI-Nspire's TI-84 Plus mode, and
-the eZ80-based TI-84 Plus CE family are not currently supported.
+windows instead of erasing otherwise known pages. TI-73 and TI-Nspire's TI-84 Plus mode are outside this loader's coverage.
 
 The opt-in full-ROM integration test reads images from `TI_Z80_FULL_ANALYSIS`.
 Large local or CI corpora can be divided safely among independent Gradle
@@ -210,8 +290,10 @@ relationships. The legacy resolution/reason fields and persisted property schema
 remain readable. Candidate lists are canonicalized for stable comparisons.
 
 Corpus reports use `auditSchemaVersion: 1` and include `audit`, `auditCounts`,
-`flowFrontiers`, refinement rounds, and execution diagnostics. Instruction detail
-is on by default; `TI_Z80_AUDIT_INSTRUCTIONS=0` disables the larger instruction
+`flowFrontiers`, refinement rounds, and execution diagnostics. The
+`refinementProfile` array records mapper and forward-execution time, state counts,
+worklist steps, and state joins per round for the last analyzer invocation.
+Instruction detail is on by default. `TI_Z80_AUDIT_INSTRUCTIONS=0` disables the larger instruction
 section. The public `TI Analysis Flow Frontiers` string-property map records
 unresolved computed targets, return addresses, and branch target mappings. These
 are conservative static frontiers, not proof that code beyond them executes.
@@ -242,10 +324,12 @@ To compare complete report sets by ROM hash and access identity:
 node scripts/compare_rom_accesses.mjs /path/to/baseline /path/to/updated
 ```
 
-The comparison reports gained/lost coverage separately from newly reported or
-removed accesses. It refuses mismatched ROM sets, so a partial validation run
-cannot silently stand in for the complete corpus. Both audit scripts are covered
-by `auditScriptTest`.
+The comparison reports gained/lost coverage, newly reported or removed accesses,
+and changes to matched logical addresses and byte-level physical destinations.
+`destinationChanges.uniquePhysical` counts changed destinations where both
+accesses are still classified as `UNIQUE`. The comparison refuses mismatched ROM
+sets, so a partial validation run cannot silently stand in for the complete
+corpus. Both audit scripts are covered by `auditScriptTest`.
 
 With Node.js available, audit the generated reports using:
 

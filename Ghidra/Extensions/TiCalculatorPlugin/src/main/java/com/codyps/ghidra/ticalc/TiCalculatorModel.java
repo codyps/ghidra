@@ -144,6 +144,47 @@ enum TiCalculatorModel {
 		};
 	}
 
+	private static final Map<Integer, String> LINK_PORTS = Map.of(0x00, "LINK_PORT",
+		0x08, "LINK_ASSIST_CONTROL", 0x09, "LINK_ASSIST_STATUS", 0x0a, "LINK_ASSIST_RX",
+		0x0b, "LINK_ASSIST_0B", 0x0c, "LINK_ASSIST_0C", 0x0d, "LINK_ASSIST_TX");
+
+	private static final Map<Integer, String> USB_PORTS = Map.ofEntries(
+		Map.entry(0x4a, "USB_PHY_CONTROL"), Map.entry(0x4b, "USB_POWER_CONTROL"),
+		Map.entry(0x4c, "USB_CONTROLLER_STATUS"), Map.entry(0x4d, "USB_LINE_STATE"),
+		Map.entry(0x54, "USB_CONTROL_54"), Map.entry(0x55, "USB_INTERRUPT_STATUS"),
+		Map.entry(0x56, "USB_LINE_EVENTS"), Map.entry(0x57, "USB_EVENT_CONTROL"),
+		Map.entry(0x5a, "USB_PRESENTATION_CONTROL"), Map.entry(0x5b, "USB_PROTOCOL_CONTROL"),
+		Map.entry(0x80, "USB_DEVICE_ADDRESS"), Map.entry(0x81, "USB_POWER_STATUS"),
+		Map.entry(0x82, "USB_TX_EVENTS"), Map.entry(0x84, "USB_RX_EVENTS"),
+		Map.entry(0x86, "USB_BUS_EVENTS"), Map.entry(0x87, "USB_TX_EVENT_ENABLE"),
+		Map.entry(0x89, "USB_RX_EVENT_ENABLE"), Map.entry(0x8b, "USB_BUS_EVENT_ENABLE"),
+		Map.entry(0x8c, "USB_FRAME_LOW"), Map.entry(0x8d, "USB_FRAME_HIGH"),
+		Map.entry(0x8e, "USB_PIPE_INDEX"), Map.entry(0x8f, "USB_DEVICE_CONTROL"),
+		Map.entry(0x90, "USB_TX_MAX_PACKET"), Map.entry(0x91, "USB_PIPE_TX_STATUS"),
+		Map.entry(0x92, "USB_PIPE_TX_CONTROL"), Map.entry(0x93, "USB_RX_MAX_PACKET"),
+		Map.entry(0x94, "USB_PIPE_RX_STATUS"), Map.entry(0x95, "USB_PIPE_RX_CONTROL"),
+		Map.entry(0x96, "USB_RX_COUNT_LOW"), Map.entry(0x97, "USB_RX_COUNT_HIGH"),
+		Map.entry(0x98, "USB_TX_PIPE_TYPE"), Map.entry(0x99, "USB_TX_INTERVAL"),
+		Map.entry(0x9a, "USB_RX_PIPE_TYPE"), Map.entry(0x9b, "USB_RX_INTERVAL"),
+		Map.entry(0xa0, "USB_FIFO_0"), Map.entry(0xa1, "USB_FIFO_1"),
+		Map.entry(0xa2, "USB_FIFO_2"));
+
+	private static final Map<Integer, String> TI84_LINK_PORTS;
+	static {
+		Map<Integer, String> ports = new HashMap<>(LINK_PORTS);
+		ports.putAll(USB_PORTS);
+		TI84_LINK_PORTS = Map.copyOf(ports);
+	}
+
+	Map<Integer, String> peripheralPorts() {
+		return switch (this) {
+			case TI85, TI86 -> Map.of(0x07, "LINK_PORT");
+			case TI83PSE -> LINK_PORTS;
+			case TI84P, TI84PSE -> TI84_LINK_PORTS;
+			default -> Map.of();
+		};
+	}
+
 	boolean sameBankControlPort(int first, int second) {
 		return normalizeBankPort(first) == normalizeBankPort(second);
 	}

@@ -25,6 +25,11 @@ dependencies {
 	api project(':Base')
 }
 
+// Users install the optional upstream processor locally with install-ce-language.sh.
+tasks.named('zipExtensions') {
+	exclude '**/data/languages/ez80/**', '**/data/languages/.ce-install.*/**', '**/.gitignore'
+}
+
 // This extension's regression/corpus tasks must fail the build on test failure.
 tasks.withType(Test).configureEach {
 	ignoreFailures = false
@@ -34,8 +39,12 @@ tasks.withType(Test).configureEach {
 // destination environment changed. Do not report Gradle's cached result as a
 // newly generated ROM audit.
 tasks.named('integrationTest') {
+	if (System.getenv('TI84CE_OS_585')) {
+		inputs.file(System.getenv('TI84CE_OS_585'))
+	}
 	outputs.upToDateWhen {
-		!System.getenv('TI_Z80_FULL_ANALYSIS') && !System.getenv('TI_Z80_ROMS')
+		!System.getenv('TI_Z80_FULL_ANALYSIS') && !System.getenv('TI_Z80_ROMS') &&
+			!System.getenv('TI_68K_FIRMWARE')
 	}
 }
 

@@ -4,11 +4,26 @@ import fs from 'node:fs';
 import path from 'node:path';
 import {pathToFileURL} from 'node:url';
 
+function logicalAddresses(access) {
+  return [...new Set(access.logicalAddresses ?? [])].sort((a,b)=>a-b);
+}
+
+function physicalDestinations(access) {
+  const destinations = new Map();
+  for (const {byteOffset,logicalAddress,addressText} of access.destinations ?? []) {
+    const destination = {byteOffset,logicalAddress,addressText};
+    destinations.set(JSON.stringify(destination),destination);
+  }
+  return [...destinations.keys()].sort().map(key=>destinations.get(key));
+}
+
 export function compareReports(before, after) {
   if (JSON.stringify(Object.keys(before).sort()) !== JSON.stringify(Object.keys(after).sort())) {
     throw new Error('Report sets contain different ROM hashes');
   }
   const coverage = {matched:0, gained:0, lost:0, newlyReported:0, noLongerReported:0};
+  const destinationChanges = {logical:0,physical:0,uniquePhysical:0};
+  const destinationExamples = {logical:[],physical:[],uniquePhysical:[]};
   const transitions = {}, examples = {}, totals = {before:{},after:{}};
   const accesses = report => {
     const result = new Map(), occurrences = new Map();
@@ -49,9 +64,26 @@ export function compareReports(before, after) {
         if (list.length < 8) list.push({sha256:hash,access:JSON.parse(key),
           before:{resolution:a.resolution,reason:a.reason},after:{resolution:b.resolution,reason:b.reason}});
       }
+      const recordChange = (field, previous, next) => {
+        destinationChanges[field]++;
+        const list = destinationExamples[field];
+        if (list.length < 8) list.push({sha256:hash,access:JSON.parse(key),before:previous,after:next});
+      };
+      const beforeLogical = logicalAddresses(a), afterLogical = logicalAddresses(b);
+      if (JSON.stringify(beforeLogical) !== JSON.stringify(afterLogical)) {
+        recordChange('logical',beforeLogical,afterLogical);
+      }
+      const beforePhysical = physicalDestinations(a), afterPhysical = physicalDestinations(b);
+      if (JSON.stringify(beforePhysical) !== JSON.stringify(afterPhysical)) {
+        recordChange('physical',beforePhysical,afterPhysical);
+        if (a.resolution === 'UNIQUE' && b.resolution === 'UNIQUE') {
+          recordChange('uniquePhysical',beforePhysical,afterPhysical);
+        }
+      }
     }
   }
-  return {schemaVersion:1,images:Object.keys(before).length,coverage,transitions,totals,examples};
+  return {schemaVersion:2,images:Object.keys(before).length,coverage,transitions,totals,examples,
+    destinationChanges,destinationExamples};
 }
 
 function readReports(directory) {

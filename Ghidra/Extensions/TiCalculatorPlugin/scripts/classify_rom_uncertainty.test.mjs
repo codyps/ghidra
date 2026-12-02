@@ -20,6 +20,27 @@ test('comparison distinguishes coverage gains, losses and denominator changes', 
   assert.throws(()=>compareReports(before,{}),/different ROM hashes/);
 });
 
+test('comparison reports changed unique physical destinations and logical pointers', () => {
+  const reference = (byteOffset, logicalAddress, addressText) =>
+    ({byteOffset,logicalAddress,addressText});
+  const beforeAccess = {pcodeOpIndex:0,kind:'READ',role:'MEMORY',size:2,
+    resolution:'UNIQUE',reason:'NONE',logicalAddresses:[0x7fff],destinations:[
+      reference(0,0x7fff,'WIN1_ROM_03::7fff'),reference(1,0x8000,'WIN2_ROM_00::8000')]};
+  const report = access => ({hash:{sha256:'hash',model:'TI-86',accesses:{'ram:0000':[access]}}});
+  const before = report(beforeAccess);
+  const changedBank = {...beforeAccess,destinations:[
+    reference(0,0x7fff,'WIN1_ROM_04::7fff'),beforeAccess.destinations[1]]};
+  const comparison = compareReports(before,report(changedBank));
+  assert.deepEqual(comparison.destinationChanges,{logical:0,physical:1,uniquePhysical:1});
+  assert.deepEqual(comparison.destinationExamples.uniquePhysical[0].after,changedBank.destinations);
+  assert.deepEqual(comparison.transitions,{'UNIQUE->UNIQUE':1});
+  assert.deepEqual(compareReports(before,report({...beforeAccess,logicalAddresses:[0x8000]}))
+    .destinationChanges,{logical:1,physical:0,uniquePhysical:0});
+  assert.deepEqual(compareReports(before,report({...beforeAccess,destinations:[
+    beforeAccess.destinations[1],...beforeAccess.destinations]})).destinationChanges,
+  {logical:0,physical:0,uniquePhysical:0});
+});
+
 test('listing discovery separates service roots and handles cycles and missing targets', () => {
   const result = listingDiscovery({model:'TI-83', instructionsDetail:{
     'ram:0000':{flows:['ram:0100']},

@@ -411,6 +411,9 @@ public class TiCalculatorFullRomAnalysisTest extends AbstractGhidraHeadedIntegra
 					report.put("flowFrontiers", flowFrontiers);
 					report.put("refinementRounds", program.getOptions(Program.PROGRAM_INFO)
 						.getInt("TI Analysis Refinement Rounds", 0));
+					report.put("refinementProfile", com.google.gson.JsonParser.parseString(
+						program.getOptions(Program.PROGRAM_INFO)
+							.getString(TiBankSwitchAnalyzer.REFINEMENT_PROFILE, "[]")));
 					report.put("executionDiagnostics", program.getOptions(Program.PROGRAM_INFO)
 						.getString("TI Abstract Execution Diagnostics", ""));
 					report.put("backwardRecoveryBudgetExhaustions", program.getOptions(Program.PROGRAM_INFO)
